@@ -1,0 +1,221 @@
+namespace streaky/playwright
+
+from /core/collections import list
+from /core/codecs import encode-base64
+from /core/documents import document-decodable, document-value, make-document-string as string-value
+from /core/documents/json import decode-typed-json, default-json-options
+
+public class bounding-box implements document-decodable
+    x float
+    y float
+    width float
+    height float
+
+private function text-query locator; remote target, method string, text string, exact bool
+    fields = instance parameters;
+    fields.flag; 'exact', exact
+    return instance locator; (remote.refine; method, (list; (string-value; move text), (fields.finish;)))
+
+# Page, frame and locator share the same lazy selector vocabulary. Neither
+# querying nor chaining needs an I/O operation or a handle in the driver.
+private trait locator-queries uses remote-owner
+    function locator locator; selector string
+        return instance locator; (this.remote.refine; 'locator', (list; (string-value; move selector)))
+
+    function frame-locator frame-locator; selector string
+        return instance frame-locator; (this.remote.refine; 'frameLocator', (list; (string-value; move selector)))
+
+    function get-by-role locator; role string, name string|none = none, exact bool = false
+        fields = instance parameters;
+        fields.text; 'name', move name
+        fields.flag; 'exact', exact
+        return instance locator; (this.remote.refine; 'getByRole', (list; (string-value; role), (fields.finish;)))
+
+    function get-by-role-matching locator; role string, pattern string, flags string = ''
+        args = list; (string-value; move role), (string-value; move pattern), (string-value; move flags)
+        return instance locator; (this.remote.refine; 'roleMatching', move args)
+
+    function get-by-test-id locator; id string
+        return instance locator; (this.remote.refine; 'getByTestId', (list; (string-value; move id)))
+
+    function get-by-text locator; text string, exact bool = false
+        return text-query; this.remote, 'getByText', move text, exact
+
+    function get-by-text-matching locator; pattern string, flags string = ''
+        args = list; (string-value; move pattern), (string-value; move flags)
+        return instance locator; (this.remote.refine; 'textMatching', move args)
+
+    function get-by-label locator; text string, exact bool = false
+        return text-query; this.remote, 'getByLabel', move text, exact
+
+    function get-by-placeholder locator; text string, exact bool = false
+        return text-query; this.remote, 'getByPlaceholder', move text, exact
+
+    function get-by-alt-text locator; text string, exact bool = false
+        return text-query; this.remote, 'getByAltText', move text, exact
+
+    function get-by-title locator; text string, exact bool = false
+        return text-query; this.remote, 'getByTitle', move text, exact
+
+public class frame-locator uses locator-queries
+    private function construct; remote target
+        this.remote = move remote
+
+public class locator uses locator-queries
+    private function construct; remote target
+        this.remote = move remote
+
+    function filter locator; has-text string|none = none, has-not-text string|none = none, visible bool|none = none
+        fields = instance parameters;
+        fields.text; 'hasText', move has-text
+        fields.text; 'hasNotText', move has-not-text
+        if visible != none
+            fields.flag; 'visible', visible
+        return instance locator; (this.remote.refine; 'filter', (list; (fields.finish;)))
+
+    function first locator;
+        return instance locator; (this.remote.refine; 'first')
+
+    function last locator;
+        return instance locator; (this.remote.refine; 'last')
+
+    function nth locator; index int
+        return instance locator; (this.remote.refine; 'nth', (list; (number; index)))
+
+    async function wait-for; state string = 'visible', timeout-ms int|none = none
+        fields = with-timeout; timeout-ms
+        fields.text; 'state', state
+        _ = await invoke; this.remote, 'waitFor', (list; (fields.finish;))
+
+    async function click; button string = 'left', timeout-ms int|none = none, force bool = false
+        fields = with-timeout; timeout-ms
+        fields.text; 'button', button
+        fields.flag; 'force', force
+        _ = await invoke; this.remote, 'click', (list; (fields.finish;))
+
+    # Register the listener before the click, even for synchronous handlers.
+    async function click-for-response api-response; pattern string, timeout-ms int|none = none
+        args = list; (string-value; move pattern), (timed-options; timeout-ms)
+        return response-from; (await invoke; this.remote, 'clickForResponse', move args)
+
+    async function click-for-download string; path string, timeout-ms int|none = none
+        args = list; (string-value; move path), (timed-options; timeout-ms)
+        result = await invoke; this.remote, 'clickForDownload', move args
+        return result.text;
+
+    async function click-for-popup page; timeout-ms int|none = none
+        remote = this.remote
+        result = await invoke; remote, 'clickForPopup', (list; (timed-options; timeout-ms))
+        return opened-page; remote.session, move result
+
+    async function double-click;
+        _ = await invoke; this.remote, 'dblclick'
+
+    async function hover;
+        _ = await invoke; this.remote, 'hover'
+
+    async function focus;
+        _ = await invoke; this.remote, 'focus'
+
+    async function scroll-into-view;
+        _ = await invoke; this.remote, 'scrollIntoViewIfNeeded'
+
+    async function fill; value string, timeout-ms int|none = none
+        _ = await invoke; this.remote, 'fill', (list; (string-value; move value), (timed-options; timeout-ms))
+
+    async function press; key string
+        _ = await invoke; this.remote, 'press', (list; (string-value; key))
+
+    async function press-sequentially; text string
+        _ = await invoke; this.remote, 'pressSequentially', (list; (string-value; move text))
+
+    async function check;
+        _ = await invoke; this.remote, 'check'
+
+    async function uncheck;
+        _ = await invoke; this.remote, 'uncheck'
+
+    async function select-option list of string; value string
+        result = await invoke; this.remote, 'selectOption', (list; (string-value; move value))
+        return result.strings;
+
+    async function select-options list of string; values list of string
+        result = await invoke; this.remote, 'selectOption', (list; (string-array; move values))
+        return result.strings;
+
+    async function set-input-files; paths list of string
+        _ = await invoke; this.remote, 'setInputFiles', (list; (string-array; move paths))
+
+    async function upload; name string, mime-type string, data bytes
+        args = list; (string-value; move name), (string-value; move mime-type), (string-value; (encode-base64; move data, false, true))
+        _ = await invoke; this.remote, 'upload', move args
+
+    async function count int;
+        result = await invoke; this.remote, 'count'
+        return result.integer;
+
+    async function inner-text string;
+        result = await invoke; this.remote, 'innerText'
+        return result.text;
+
+    async function text-content string|none;
+        result = await invoke; this.remote, 'textContent'
+        return result.optional-text;
+
+    async function input-value string;
+        result = await invoke; this.remote, 'inputValue'
+        return result.text;
+
+    async function get-attribute string|none; name string
+        result = await invoke; this.remote, 'getAttribute', (list; (string-value; move name))
+        return result.optional-text;
+
+    async function all-inner-texts list of string;
+        result = await invoke; this.remote, 'allInnerTexts'
+        return result.strings;
+
+    async function all-text-contents list of string;
+        result = await invoke; this.remote, 'allTextContents'
+        return result.strings;
+
+    async function is-visible bool;
+        result = await invoke; this.remote, 'isVisible'
+        return result.flag;
+
+    async function is-enabled bool;
+        result = await invoke; this.remote, 'isEnabled'
+        return result.flag;
+
+    async function is-disabled bool;
+        result = await invoke; this.remote, 'isDisabled'
+        return result.flag;
+
+    async function is-checked bool;
+        result = await invoke; this.remote, 'isChecked'
+        return result.flag;
+
+    async function is-editable bool;
+        result = await invoke; this.remote, 'isEditable'
+        return result.flag;
+
+    async function bounding-box bounding-box|none;
+        result = await invoke; this.remote, 'boundingBox'
+        if result.payload == 'null'
+            return none
+        decoded = decode-typed-json; result.payload, bounding-box, (default-json-options;), false
+        if decoded.failed
+            throw playwright-error; 'Invalid bounding box from Playwright'
+        return move decoded.value
+
+    async function screenshot bytes; format string = 'png', quality int|none = none, scale string = 'device'
+        options = capture-options; format, quality, scale, none
+        result = await invoke; this.remote, 'screenshot', (list; move options)
+        return move result.body
+
+    async function evaluate document-value; expression string, argument document-value|none = none
+        result = await invoke; this.remote, 'evaluate', (evaluation-args; move expression, move argument)
+        return result.document;
+
+    async function evaluate-all document-value; expression string, argument document-value|none = none
+        result = await invoke; this.remote, 'evaluateAll', (evaluation-args; move expression, move argument)
+        return result.document;

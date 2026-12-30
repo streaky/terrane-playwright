@@ -1,0 +1,188 @@
+namespace streaky/playwright
+
+from /core/collections import list, range
+from /core/encodings import utf8
+from /core/errors import throwable, decode-error, index-error
+from /core/process import environment
+from /core/process/child import
+    child-input-stream, child-output-stream, child-process, process-error, spawn-process
+
+public class playwright-error implements throwable
+    message string
+
+    function construct; message string
+        this.message = move message
+
+    function render string;
+        return this.message
+
+private function driver-path string; configured string
+    if configured != ''
+        return configured
+    for entry in (environment;)
+        if entry.name.text == 'TERRANE_PLAYWRIGHT_DRIVER' and entry.value.is-text and entry.value.text != ''
+            return entry.value.text
+    return '.trn/playwright/driver.cjs'
+
+private async function start-driver child-process; node string, path string
+    try
+        return await spawn-process; node, (list; '--', path)
+    catch process-error as problem
+        throw playwright-error; 'Cannot start Playwright driver using ' + node + ': ' + problem.message
+
+# All commands are compact JSON followed by LF. Never put user data in argv.
+# Limit the slice on a partial write, rather than copying the whole remaining request.
+private async function write-command; writer child-input-stream, data bytes
+    size = data.length
+    offset = 0
+    while offset < size
+        end = offset + 65536
+        if end > size
+            end = size
+        written = await writer.write; data[range; offset, end]
+        if written == 0
+            throw playwright-error; 'Playwright driver stopped accepting input'
+        offset = offset + written
+
+private async function read-exact bytes; reader child-output-stream, remaining int
+    data = b''
+    while remaining > 0
+        chunk = await reader.read; remaining
+        if chunk.end
+            throw playwright-error; 'Unexpected EOF from Playwright driver. Check the driver path and Node installation.'
+        remaining = remaining - chunk.data.length
+        data = (move data).concat; move chunk.data
+    return move data
+
+private function frame-size int; header ref bytes, offset int
+    size = 0
+    for index in (range; offset, offset + 4)
+        size = size * 256 + header[index]
+    return size
+
+# One status byte, big-endian metadata and body lengths, then UTF-8 and raw
+# bytes. Screenshots and HTTP bodies never have to round-trip through JSON.
+private async function transfer driver-reply; writer child-input-stream, reader child-output-stream, command bytes
+    await write-command; move writer, move command
+    header = await read-exact; reader, 9
+    metadata-size = frame-size; header, 1
+    body-size = frame-size; header, 5
+    if header[0] > 1 or metadata-size > 16777216 or body-size > 67108864
+        throw playwright-error; 'Invalid or oversized Playwright driver frame'
+    metadata = await read-exact; reader, metadata-size
+    payload = (move metadata).decode; utf8
+    body = await read-exact; reader, body-size
+    return instance driver-reply; {
+        failed = header[0] == 1
+        payload = move payload
+        body = move body
+    }
+
+# stderr is independent of the framed protocol. A verbose browser or DEBUG
+# setting must not be able to fill this pipe and block the response.
+private async function read-diagnostics string; reader child-output-stream
+    prefix = b''
+    while true
+        chunk = await reader.read; 8192
+        if chunk.end
+            break
+        if prefix.length == 0
+            prefix = move chunk.data
+    try
+        return (move prefix).decode; utf8
+    catch decode-error
+        return 'Non-UTF-8 driver diagnostics'
+
+private async function exchange driver-reply; child ref child-process, command bytes, limit-ms int
+    # Child waits use host elapsed time even in a virtual-clock Terrane test.
+    try
+        select
+            case result = await transfer; (child.input;), (child.output;), move command
+                return move result
+            case detail = await read-diagnostics; (child.errors;)
+                throw playwright-error; 'Playwright driver stopped: ' + detail
+            case status = await child.wait; limit-ms
+                if status.timed-out
+                    throw playwright-error; 'Playwright driver exceeded the ' + limit-ms + ' ms command deadline'
+                throw playwright-error; 'Playwright driver exited unexpectedly. Check the driver path and Node installation.'
+    catch process-error, decode-error, index-error as problem
+        throw playwright-error; 'Playwright driver I/O: ' + problem.message
+
+private async function stop-driver; child ref child-process
+    try
+        await child.close-input;
+        status = await child.wait; 5000
+        if status.timed-out
+            child.terminate;
+            _ = await child.wait; 3000
+            throw playwright-error; 'Playwright driver did not shut down in time'
+        code = status.exit-code
+        if code != none
+            if code == 0
+                return
+        throw playwright-error; 'Playwright driver failed during shutdown'
+    catch process-error as problem
+        throw playwright-error; 'Cannot stop Playwright driver: ' + problem.message
+
+# Handles share one process and at most one command owns both pipes. Only a
+# completely read reply restores the lease: cancellation or a broken frame
+# cannot make a later command consume the wrong result.
+private class driver-session
+    private process child-process|none
+    private busy bool
+    private limit-ms int
+
+    function construct; child child-process, limit-ms int
+        this.process = move child
+        this.limit-ms = limit-ms
+
+    function is-open bool;
+        return this.busy or this.process != none
+
+    private mutable function acquire child-process;
+        if this.busy
+            throw playwright-error; 'Another operation is active on this browser'
+        child = move this.process
+        if child != none
+            this.busy = true
+            return move child
+        throw playwright-error; 'Browser is closed'
+
+    private mutable function restore; child child-process
+        this.process = move child
+        this.busy = false
+
+    mutable async function send driver-reply; command bytes
+        child = this.acquire;
+        complete = false
+        try
+            result = await exchange; child, move command, this.limit-ms
+            complete = true
+            return move result
+        finally
+            if complete
+                this.restore; move child
+            else
+                this.busy = false
+                try
+                    await stop-driver; child
+                catch playwright-error
+                    # Preserve the original failure. Releasing the child
+                    # owner requests termination if it is still running.
+
+    mutable async function close;
+        if not (this.is-open;)
+            return
+        child = this.acquire;
+        try
+            await stop-driver; child
+        finally
+            this.busy = false
+
+    function destruct;
+        if this.process != none
+            try
+                await this.close;
+            catch playwright-error
+                # Final release cannot report a failure; explicit close does.
+                return

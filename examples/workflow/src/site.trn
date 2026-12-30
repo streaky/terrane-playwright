@@ -1,0 +1,38 @@
+namespace playwright-workflow
+
+from /core/collections import list
+from /core/errors import throwable
+from /core/networking import tcp-listener
+from /streaky/http-server import create-application
+from /streaky/http-server/internal import incoming-request, wire-response, encoded-response
+
+private async function form wire-response; _request incoming-request
+    html = >>
+        <!doctype html><title>Project request</title>
+        <form action="/preview">
+          <label>Project name <input name="project" required></label>
+          <button>Preview project</button>
+        </form>
+    return encoded-response; 200, 'text/html; charset=utf-8', move html
+
+private async function preview wire-response; request incoming-request
+    name = request.query-value; 'project'
+    if name != none
+        if (name.trim;) != ''
+            safe = name.replace; (list; '&', '<', '>'), (list; '&amp;', '&lt;', '&gt;')
+            header = >>
+                <!doctype html><title>Project preview</title>
+                <style>
+                  body { font: 20px system-ui; color: #173442; background: #f1f6f7; margin: 12vh 12vw }
+                  main { max-width: 36em; background: white; border-top: 5px solid #138475; padding: 2em }
+                  h1 { margin: .4em 0 0 } p { margin: 0; color: #426570 }
+                </style>
+                <main><p>Project preview</p>
+            return encoded-response; 200, 'text/html; charset=utf-8', header + '<h1>' + safe + '</h1></main>'
+    return encoded-response; 422, 'text/plain', 'Enter a project name.'
+
+async function serve-site throws throwable; listener tcp-listener
+    app = create-application;
+    app = app.route; 'GET', '/new', form
+    app = app.route; 'GET', '/preview', preview
+    await app.serve-listener; move listener

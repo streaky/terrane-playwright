@@ -1,0 +1,48 @@
+namespace playwright-workflow
+
+from /core/filesystem import filesystem-capability, filesystem-write-atomic
+from /core/filesystem/paths import path
+from /core/networking import listen-tcp
+from /core/process import arguments
+from /streaky/playwright import launch, page, playwright-error
+
+# The browser and the API client talk to the same real Terrane site.
+private async function workflow; tab page, origin string
+    request = tab.request;
+    rejected = await request.get; origin + '/preview'
+    if rejected.status != 422
+        throw playwright-error; 'The site accepted a missing project name'
+    _ = await tab.goto; origin + '/new'
+    name = tab.get-by-label; 'Project name'
+    await name.fill; 'River & Rail'
+    create = tab.get-by-role; 'button', 'Preview project'
+    await create.click;
+    await tab.wait-for-url; '**/preview?project=River+%26+Rail'
+    heading = tab.get-by-role; 'heading', 'River & Rail', true
+    await heading.wait-for;
+    print; (await heading.inner-text;), ': ', (await tab.url;)
+    args = arguments;
+    if args.length > 0
+        image = await tab.screenshot; full-page = true
+        saved = filesystem-write-atomic; (filesystem-capability;), (instance path; args[0].text), move image
+        if saved.failed
+            throw playwright-error; saved.message
+
+private async function check-site; origin string
+    driver = await launch;
+    try
+        context = await driver.new-context;
+        tab = await context.new-page;
+        await workflow; tab, origin
+        await context.close;
+    finally
+        await driver.close;
+
+async function main;
+    listener = await listen-tcp; '127.0.0.1:0'
+    origin = 'http://' + listener.local-address
+    select
+        case await serve-site; move listener
+            throw playwright-error; 'The fixture stopped before the browser finished'
+        case await check-site; origin
+            return

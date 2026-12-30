@@ -1,0 +1,143 @@
+namespace streaky/playwright
+
+from /core/collections import list, map
+from /core/documents import document-decodable, document-value, make-document-string as string-value
+from /core/documents/json import decode-typed-json, default-json-options, parse-json
+from /core/encodings import utf8
+from /core/errors import decode-error
+
+public class request-options
+    headers map of string, string
+    form (map of string, string)|none
+    data string|none
+    json document-value|none
+    max-redirects int|none
+    timeout-ms int|none
+
+public class response-header implements document-decodable
+    name string
+    value string
+
+private class response-info implements document-decodable
+    status int
+    url string
+    headers list of response-header
+
+public class api-response
+    status int
+    url string
+    headers list of response-header
+    body bytes
+
+    private function construct; info response-info, body bytes
+        this.status = info.status
+        this.url = move info.url
+        this.headers = move info.headers
+        this.body = move body
+
+    function ok bool;
+        return this.status >= 200 and this.status < 300
+
+    function header string|none; name string
+        key = name.lower;
+        for item in ref this.headers
+            if (item.name.lower;) == key
+                return item.value
+        return none
+
+    function header-values list of string; name string
+        key = name.lower;
+        values list of string = list;
+        for item in ref this.headers
+            if (item.name.lower;) == key
+                values.append; item.value
+        return move values
+
+    function text string;
+        try
+            return this.body.decode; utf8
+        catch decode-error
+            throw playwright-error; 'Response body is not valid UTF-8'
+
+    function json document-value;
+        return checked-document; (parse-json; (this.text;), (default-json-options;))
+
+private function response-from api-response; result driver-reply
+    decoded = decode-typed-json; result.payload, response-info, (default-json-options;), false
+    if decoded.failed
+        throw playwright-error; 'Invalid HTTP response from Playwright'
+    return instance api-response; move decoded.value, move result.body
+
+private function request-parameters document-value; method string, options request-options
+    fields = with-timeout; options.timeout-ms
+    fields.text; 'method', method
+    redirects = options.max-redirects
+    if redirects != none
+        if redirects < 0 or redirects > 2147483647
+            throw playwright-error; 'Invalid redirect limit'
+        fields.integer; 'maxRedirects', redirects
+    form = options.form
+    json = options.json
+    headers = options.headers
+    if form != none
+        if json != none or options.data != none
+            throw playwright-error; 'Choose only one of form, json or data'
+        fields.add; 'form', (string-map; move form)
+    else if json != none
+        if options.data != none
+            throw playwright-error; 'Choose only one of form, json or data'
+        content-type = false
+        for name in (headers.keys;)
+            if (name.lower;) == 'content-type'
+                content-type = true
+        if not content-type
+            headers.set; 'Content-Type', 'application/json'
+        fields.text; 'data', json.encoded
+    else
+        fields.text; 'data', options.data
+    fields.add; 'headers', (string-map; move headers)
+    return fields.finish;
+
+public class api-request
+    private remote target
+
+    private function construct; remote target
+        this.remote = move remote
+
+    async function fetch api-response; url string, method string = 'GET', options request-options|none = none
+        settings = instance request-options;
+        if options != none
+            settings = move options
+        args = list; (string-value; move url), (request-parameters; method, move settings)
+        return response-from; (await invoke; this.remote, 'fetch', move args)
+
+    async function get api-response; url string, options request-options|none = none
+        return await this.fetch; move url, 'GET', move options
+
+    async function post api-response; url string, options request-options|none = none
+        return await this.fetch; move url, 'POST', move options
+
+private trait network-controls uses remote-owner
+    function request api-request;
+        return instance api-request; this.remote
+
+    async function set-default-timeout; timeout-ms int
+        check-timeout; timeout-ms
+        _ = await invoke; this.remote, 'setDefaultTimeout', (list; (number; timeout-ms))
+
+    async function abort-route; pattern string
+        _ = await invoke; this.remote, 'abortRoute', (list; (string-value; move pattern))
+
+    async function fulfill-route; pattern string, body string, content-type string = 'text/html', status int = 200
+        fields = instance parameters;
+        fields.text; 'body', move body
+        fields.text; 'contentType', content-type
+        fields.integer; 'status', status
+        _ = await invoke; this.remote, 'fulfillRoute', (list; (string-value; move pattern), (fields.finish;))
+
+    async function unroute; pattern string
+        _ = await invoke; this.remote, 'unroute', (list; (string-value; move pattern))
+
+    async function close;
+        if this.remote.session.is-open;
+            _ = await invoke; this.remote, 'close'

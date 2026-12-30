@@ -1,0 +1,6 @@
+{
+  "name": "terrane-playwright-driver",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "dependencies": { "playwright": "1.66.1" }
+}

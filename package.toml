@@ -1,0 +1,17 @@
+package = "streaky/playwright"
+artifact = "library"
+rust-toolchain = "pinned"
+
+[namespaces]
+"streaky/playwright" = "src"
+
+[profile]
+capabilities = ["process"]
+
+[testing]
+unit = "tests/unit"
+integration = "tests/integration"
+
+[testing.profile]
+name = "playwright-tests"
+capabilities = ["process", "filesystem", "networking", "threads", "clocks"]

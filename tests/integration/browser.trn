@@ -1,0 +1,213 @@
+namespace tests/playwright
+
+from /core/collections import list, range
+from /core/documents import make-document-string
+from /core/filesystem import filesystem-capability, filesystem-read-bounded, filesystem-write-atomic
+from /core/filesystem/paths import path
+from /core/testing import
+    assert, deny, fail, assert-equal-int, assert-equal-string, assert-equal-bytes,
+    assert-none-string, test-package-root, test-infrastructure-failure, test-arguments
+from /streaky/playwright import launch, launch-options, page, playwright-error
+
+function settings launch-options;
+    root = test-package-root;
+    if root != none
+        options = instance launch-options; {
+            driver = root + '/.trn/playwright/driver.cjs'
+            timeout-ms = 10000
+        }
+        supplied = test-arguments;
+        if supplied.length > 0
+            options.engine = supplied[0].text
+        if supplied.length > 1
+            options.executable-path = supplied[1].text
+        return move options
+    throw test-infrastructure-failure; 'Missing package root'
+
+async function test-missing-executable-reports-browser-launch-error;
+    options = settings;
+    options.executable-path = './not-an-installed-browser'
+    try
+        _ = await launch; move options
+        fail; 'Launch ignored the requested executable'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'launch:')
+        assert; (problem.message.contains; 'not-an-installed-browser')
+
+private async function form-actions; tab page
+    markup = >>
+        <label>Project <input placeholder="Title"></label>
+        <label>Visible <input type=checkbox></label>
+        <select><option value="a">A</option><option value="b">B</option></select>
+        <ul><li>Alpha <button>Save</button></li><li>Beta <button>Save</button></li></ul>
+        <output data-testid="result" hidden></output>
+        <script>
+          document.querySelector('ul').onclick = event => {
+            const result = document.querySelector('output');
+            result.textContent = event.target.parentNode.firstChild.data + document.querySelector('input').value;
+            setTimeout(() => result.hidden = false, 30);
+          };
+        </script>
+    await tab.set-content; move markup
+    title = tab.get-by-label; 'Project'
+    await title.fill; 'a "quoted" café'
+    await title.press; 'End'
+    keys = tab.keyboard;
+    await keys.insert-text; '!'
+    placeholder = tab.get-by-placeholder; 'Title'
+    assert-equal-string; (await placeholder.input-value;), 'a "quoted" café!'
+    checkbox = tab.get-by-label; 'Visible'
+    await checkbox.check;
+    assert; (await checkbox.is-checked;)
+    await checkbox.uncheck;
+    deny; (await checkbox.is-checked;)
+    menu = tab.locator; 'select'
+    selected = await menu.select-option; 'b'
+    assert-equal-string; selected[0], 'b'
+    rows = tab.locator; 'li'
+    second = rows.filter; 'Beta'
+    save = second.get-by-role; 'button', 'Save', exact = true
+    await save.click;
+    result = tab.get-by-test-id; 'result'
+    await result.wait-for;
+    assert-equal-string; (await result.inner-text;), 'Beta a "quoted" café!'
+    assert-none-string; (await result.get-attribute; 'hidden')
+    assert-equal-int; (await rows.count;), 2
+    texts = await rows.all-text-contents;
+    assert-equal-string; texts[0], 'Alpha Save'
+    values = await rows.evaluate-all; 'nodes => nodes.map(n => n.firstChild.data.trim())'
+    assert-equal-string; (values.item; 1).value.scalar, 'Beta'
+    # The saved chain must resolve a replacement node, not a stale element.
+    await tab.set-content; '<li>Beta <button disabled>Save</button></li>'
+    assert; (await save.is-disabled;)
+    assert-equal-int; (await rows.count;), 1
+
+private async function recovery; tab page
+    await tab.set-content; '<button>One</button><button>Two</button><iframe srcdoc="<b>Frame</b>"></iframe>'
+    buttons = tab.get-by-role; 'button'
+    try
+        await buttons.click;
+        fail; 'Expected a strict locator violation'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'strict mode violation')
+    missing = tab.get-by-text; 'Not here'
+    try
+        await missing.wait-for; timeout-ms = 75
+        fail; 'A missing locator must time out'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'Timeout')
+    first = buttons.first;
+    assert-equal-string; (await first.inner-text;), 'One'
+    named = tab.get-by-role-matching; 'button', '^t.o$', 'i'
+    assert-equal-string; (await named.inner-text;), 'Two'
+    literal = tab.get-by-text; '^One$'
+    assert-equal-int; (await literal.count;), 0
+    matched = tab.get-by-text-matching; '^One$'
+    assert-equal-string; (await matched.inner-text;), 'One'
+    frame = tab.frame-locator; 'iframe'
+    inner = frame.get-by-text; 'Frame', true
+    await inner.wait-for;
+    try
+        _ = await tab.evaluate; 'Promise.reject(new Error("bad page"))'
+        fail; 'A rejected promise should throw'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'bad page')
+    source = 'value => Promise.resolve({name: value, number: 2.5})'
+    value = await tab.evaluate; source, (make-document-string; "quoted'\nλ\\end")
+    assert-equal-string; (value.field; 'name').value.scalar, "quoted'\nλ\\end"
+    assert-equal-string; (value.field; 'number').value.scalar, '2.5'
+
+async function test-form-locators-waits-frames-and-recovery;
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        await form-actions; tab
+        await recovery; tab
+        await tab.close;
+        await tab.close;
+        assert; (await tab.is-closed;)
+    finally
+        await driver.close;
+    await driver.close;
+    deny; (driver.is-open;)
+
+private async function upload-and-download; tab page
+    html = >>
+        <input type=file>
+        <a download="report.txt" href="data:text/plain,Line%201%0ALine%202">Download</a>
+        <a target="_blank" href="about:blank">Popup</a>
+    await tab.set-content; move html
+    input = tab.locator; 'input'
+    await input.upload; 'notes.txt', 'text/plain', b'a\0b'
+    value = await input.evaluate; 'async el => Array.from(new Uint8Array(await el.files[0].arrayBuffer()))'
+    assert-equal-string; value.encoded, '[97,0,98]'
+    output = filesystem-write-atomic; (filesystem-capability;), (instance path; 'local file.txt'), b'from disk'
+    deny; output.failed
+    await input.set-input-files; (list; 'local file.txt')
+    observed = await input.evaluate; 'el => el.files[0].text()'
+    assert-equal-string; observed.scalar, 'from disk'
+    link = tab.get-by-role; 'link', 'Download'
+    suggested = await link.click-for-download; 'saved.txt'
+    assert-equal-string; suggested, 'report.txt'
+    saved = filesystem-read-bounded; (filesystem-capability;), (instance path; 'saved.txt'), 100
+    assert-equal-bytes; saved.data, b'Line 1\nLine 2'
+    opener = tab.get-by-text; 'Popup'
+    popup = await opener.click-for-popup;
+    await popup.set-content; '<title>Another page</title>'
+    assert-equal-string; (await popup.title;), 'Another page'
+    assert-equal-string; (await tab.title;), ''
+    await popup.close;
+
+private async function take-pictures; tab page
+    await tab.set-viewport-size; 640, 400
+    await tab.set-content; '<button style="width:160px;height:80px" onclick="this.textContent=123">Click</button>'
+    button = tab.get-by-text; 'Click'
+    box = await button.bounding-box;
+    if box != none
+        pointer = tab.mouse;
+        await pointer.move-to; box.x + 5.0, box.y + 5.0, steps = 3
+        await pointer.down;
+        await pointer.up;
+    else
+        fail; 'Missing button geometry'
+    await tab.wait-for-function; 'document.querySelector("button").textContent === "123"'
+    png = await tab.screenshot; full-page = true
+    assert-equal-bytes; png[range; 0, 8], b'\x89PNG\r\n\x1a\n'
+    assert-equal-bytes; png[range; 16, 24], b'\0\0\x02\x80\0\0\x01\x90'
+    changed = tab.get-by-text; '123'
+    jpeg = await changed.screenshot; 'jpeg', 85, 'css'
+    assert-equal-bytes; jpeg[range; 0, 3], b'\xff\xd8\xff'
+
+async function test-media-input-downloads-and-popups;
+    driver = await launch; (settings;)
+    try
+        context = await driver.new-context;
+        await context.start-tracing;
+        tab = await context.new-page;
+        await take-pictures; tab
+        await upload-and-download; tab
+        await context.stop-tracing; 'session.zip'
+        trace = filesystem-read-bounded; (filesystem-capability;), (instance path; 'session.zip'), 16777216
+        assert-equal-bytes; trace.data[range; 0, 4], b'PK\x03\x04'
+        await context.close;
+        assert; (await tab.is-closed;)
+    finally
+        await driver.close;
+
+async function test-browser-deadline-retires-the-session;
+    options = settings;
+    options.command-timeout-ms = 3000
+    driver = await launch; move options
+    tab = await driver.new-page;
+    try
+        _ = await tab.evaluate; 'new Promise(() => {})'
+        fail; 'Unresolved evaluation was not timed out'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'command deadline')
+    deny; (driver.is-open;)
+    try
+        _ = await tab.title;
+        fail; 'An interrupted command must retire the transport'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'closed')
+    await driver.close;

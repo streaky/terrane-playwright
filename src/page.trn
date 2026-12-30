@@ -1,0 +1,156 @@
+namespace streaky/playwright
+
+from /core/collections import list
+from /core/documents import document-decodable, document-value, make-document-string as string-value
+from /core/documents/json import decode-typed-json, default-json-options
+
+private class page-identity implements document-decodable
+    id int
+    context int
+
+private function opened-page page; session shared ref driver-session, result driver-reply
+    decoded = decode-typed-json; result.payload, page-identity, (default-json-options;), false
+    if decoded.failed
+        throw playwright-error; 'Invalid page identity from Playwright'
+    return instance page; (instance target; session, decoded.value.id), decoded.value.context
+
+public class browser-event implements document-decodable
+    kind string
+    url string
+    method string
+    status int
+    text string
+    level string
+
+public class event-batch implements document-decodable
+    events list of browser-event
+    dropped int
+
+public class navigation-response implements document-decodable
+    status int
+    url string
+
+    function ok bool;
+        return this.status >= 200 and this.status < 300
+
+private function navigation navigation-response|none; result driver-reply
+    if result.payload == 'null'
+        return none
+    decoded = decode-typed-json; result.payload, navigation-response, (default-json-options;), false
+    if decoded.failed
+        throw playwright-error; 'Invalid navigation result from Playwright'
+    return move decoded.value
+
+private function load-options document-value; wait-until string, timeout-ms int|none
+    settings = with-timeout; timeout-ms
+    settings.text; 'waitUntil', wait-until
+    return settings.finish;
+
+private function capture-options document-value; format string, quality int|none, scale string, full-page bool|none
+    fields = instance parameters;
+    if format != 'png' and format != 'jpeg'
+        throw playwright-error; 'Screenshot format must be png or jpeg'
+    if quality != none
+        if format != 'jpeg' or quality < 0 or quality > 100
+            throw playwright-error; 'Only JPEG accepts quality, from 0 to 100'
+        fields.integer; 'quality', quality
+    if full-page != none
+        fields.flag; 'fullPage', full-page
+    fields.text; 'type', format
+    fields.text; 'scale', scale
+    return fields.finish;
+
+private function evaluation-args list of document-value; source string, argument document-value|none
+    args = list; (string-value; move source)
+    if argument != none
+        args.append; move argument
+    return move args
+
+public class page uses locator-queries, network-controls
+    private context-id int
+
+    private function construct; remote target, context-id int
+        this.remote = move remote
+        this.context-id = context-id
+
+    function context browser-context;
+        return instance browser-context; (instance target; this.remote.session, this.context-id)
+
+    function mouse mouse;
+        return instance mouse; this.remote
+
+    function keyboard keyboard;
+        return instance keyboard; this.remote
+
+    async function goto navigation-response|none; url string, wait-until string = 'load', timeout-ms int|none = none
+        args = list; (string-value; move url), (load-options; wait-until, timeout-ms)
+        return navigation; (await invoke; this.remote, 'goto', move args)
+
+    # Initial document scripts can fetch resources before goto returns.
+    async function goto-for-response api-response; url string, pattern string, timeout-ms int|none = none
+        args = list; (string-value; move url), (string-value; move pattern), (timed-options; timeout-ms)
+        return response-from; (await invoke; this.remote, 'gotoForResponse', move args)
+
+    async function wait-for-response api-response; pattern string, timeout-ms int|none = none
+        args = list; (string-value; move pattern), (timed-options; timeout-ms)
+        return response-from; (await invoke; this.remote, 'waitForResponse', move args)
+
+    async function reload navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+        return navigation; (await invoke; this.remote, 'reload', (list; (load-options; wait-until, timeout-ms)))
+
+    async function go-back navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+        return navigation; (await invoke; this.remote, 'goBack', (list; (load-options; wait-until, timeout-ms)))
+
+    async function go-forward navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+        return navigation; (await invoke; this.remote, 'goForward', (list; (load-options; wait-until, timeout-ms)))
+
+    async function set-content; html string, wait-until string = 'load', timeout-ms int|none = none
+        args = list; (string-value; move html), (load-options; wait-until, timeout-ms)
+        _ = await invoke; this.remote, 'setContent', move args
+
+    async function url string;
+        result = await invoke; this.remote, 'url'
+        return result.text;
+
+    async function title string;
+        result = await invoke; this.remote, 'title'
+        return result.text;
+
+    async function content string;
+        result = await invoke; this.remote, 'content'
+        return result.text;
+
+    async function set-viewport-size; width int, height int
+        _ = await invoke; this.remote, 'setViewportSize', (list; (viewport; width, height))
+
+    async function wait-for-url; pattern string, wait-until string = 'load', timeout-ms int|none = none
+        args = list; (string-value; move pattern), (load-options; wait-until, timeout-ms)
+        _ = await invoke; this.remote, 'waitForURL', move args
+
+    async function wait-for-load-state; state string = 'load', timeout-ms int|none = none
+        _ = await invoke; this.remote, 'waitForLoadState', (list; (string-value; state), (timed-options; timeout-ms))
+
+    async function wait-for-function; expression string, timeout-ms int|none = none
+        _ = await invoke; this.remote, 'waitForFunction', (list; (string-value; move expression), (timed-options; timeout-ms))
+
+    async function evaluate document-value; expression string, argument document-value|none = none
+        result = await invoke; this.remote, 'evaluate', (evaluation-args; move expression, move argument)
+        return result.document;
+
+    async function screenshot bytes; full-page bool = false, format string = 'png', quality int|none = none, scale string = 'device'
+        options = capture-options; format, quality, scale, full-page
+        result = await invoke; this.remote, 'screenshot', (list; move options)
+        return move result.body
+
+    async function events event-batch;
+        result = await invoke; this.remote, 'events'
+        decoded = decode-typed-json; result.payload, event-batch, (default-json-options;), false
+        if decoded.failed
+            throw playwright-error; 'Invalid event batch from Playwright'
+        return move decoded.value
+
+    async function is-closed bool;
+        if not (this.remote.session.is-open;)
+            return true
+        result = await invoke; this.remote, 'isClosed'
+        return result.flag;
