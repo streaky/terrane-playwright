@@ -216,7 +216,9 @@ documentation:
             `new-page` opens a tab using this context's settings. `cookies`
             returns a document list. `clear-cookies` clears this context's
             cookie jar. `storage-state` returns an object for initializing
-            another context; see [[playwright.guide.sessions#snapshot]].
+            another context. It raises `playwright-error` if a storage name
+            or value contains an unpaired UTF-16 surrogate, rather than
+            returning a modified snapshot. See [[playwright.guide.sessions#snapshot]].
 
             Tracing is context-wide. Start before the first interesting action,
             then stop with the desired archive path **before closing**. See

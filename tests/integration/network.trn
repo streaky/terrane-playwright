@@ -277,6 +277,46 @@ private async function submit; listener tcp-listener, tab page, origin string
     assert; (cookies[0].contains; 'first=one')
     assert; (cookies[1].contains; 'second=two')
 
+private async function reject-lossy-snapshot; tab page, field string
+    context = tab.context;
+    try
+        _ = await context.storage-state;
+        fail; 'Storage snapshot silently changed a ' + field
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'unpaired UTF-16 surrogate in a storage ' + field)
+        deny; (problem.message.contains; 'private')
+
+async function test-storage-state-rejects-unpaired-surrogates;
+    driver = await launch; (settings;)
+    try
+        url = 'https://account.test/inbox'
+        tab = await driver.new-page;
+        await tab.fulfill-route; url, '<title>Inbox</title>'
+        _ = await tab.goto; url
+        # Replacing the malformed name would collide with a real U+FFFD key.
+        _ = await tab.evaluate; 'localStorage.setItem("private\ufffd", "keep"); localStorage.setItem("private\ud800", "other"); true'
+        await reject-lossy-snapshot; tab, 'name'
+        original = await tab.evaluate; 'localStorage.getItem("private\ud800")'
+        assert-equal-string; original.scalar, 'other'
+
+        _ = await tab.evaluate; 'localStorage.removeItem("private\ud800"); localStorage.setItem("entry", "private\udfff"); true'
+        await reject-lossy-snapshot; tab, 'value'
+        unchanged = await tab.evaluate; 'localStorage.getItem("entry") === "private\udfff"'
+        assert-equal-string; unchanged.scalar, 'true'
+
+        _ = await tab.evaluate; 'localStorage.setItem("entry", "\ud800\udf48"); true'
+        context = tab.context;
+        saved = await context.storage-state;
+        restored = await driver.new-page; (instance context-options; { storage-state = saved })
+        await restored.fulfill-route; url, '<title>Inbox</title>'
+        _ = await restored.goto; url
+        kept = await restored.evaluate; 'localStorage.getItem("private\ufffd")'
+        assert-equal-string; kept.scalar, 'keep'
+        paired = await restored.evaluate; 'localStorage.getItem("entry")'
+        assert-equal-string; paired.scalar, "\u{10348}"
+    finally
+        await driver.close;
+
 async function test-request-shares-only-its-own-browser-context;
     driver = await launch; (settings;)
     try

@@ -105,6 +105,15 @@ documentation:
             not restore tabs, routes, in-memory application state or session
             storage. There is no IndexedDB opt-in in this API. Clearing cookies
             does not clear all other storage; start a new context for a clean user.
+
+            Unlike ordinary page reads, `storage-state` never substitutes
+            U+FFFD for an unpaired UTF-16 surrogate. Doing so could change a
+            stored value or turn two different `localStorage` keys into the
+            same key. If a name or value contains one, the call raises
+            `playwright-error` without returning a partial snapshot. The
+            context remains usable. Correct or remove the affected entry
+            in the application before retrying. Valid surrogate pairs and
+            literal U+FFFD characters are preserved.
         - type: admonition
           id: secrets
           kind: warning

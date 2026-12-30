@@ -57,7 +57,7 @@ const selectors = new Set([
   'getByAltText', 'getByPlaceholder', 'getByTitle', 'filter', 'first', 'last', 'nth',
 ]);
 const direct = new Set([
-  'version', 'close', 'isClosed', 'setDefaultTimeout', 'clearCookies', 'cookies', 'storageState',
+  'version', 'close', 'isClosed', 'setDefaultTimeout', 'clearCookies', 'cookies',
   'url', 'title', 'content', 'setContent', 'setViewportSize', 'waitForURL', 'waitForLoadState',
   'waitFor', 'click', 'dblclick', 'hover', 'focus', 'fill', 'press', 'pressSequentially', 'check',
   'uncheck', 'selectOption', 'setInputFiles', 'scrollIntoViewIfNeeded', 'count', 'innerText',
@@ -133,6 +133,7 @@ async function dispatch({ id, steps = [], method, args = [] }) {
   switch (method) {
     case 'newContext': return { value: registerContext(await browser.newContext(first)) };
     case 'newPage': return { value: registerPage(await owner.newPage(...args)) };
+    case 'storageState': return { value: await owner.storageState(), replacer: storageValue };
     case 'traceStart': await owner.tracing.start(first); return {};
     case 'traceStop': await owner.tracing.stop({ path: first }); return {};
     case 'abortRoute': await owner.route(first, route => route.abort()); return {};
@@ -193,13 +194,26 @@ async function dispatch({ id, steps = [], method, args = [] }) {
   }
 }
 
-function jsonValue(key, value) {
-  // Terrane strings cannot represent lone surrogates. Repair values, but
-  // never rename keys: two distinct properties could become the same field.
+function checkJsonValue(key, value) {
+  // Renaming a malformed key could merge distinct properties.
   if (!key.isWellFormed()) throw new Error('Result contains an unpaired UTF-16 surrogate in an object key');
-  if (typeof value === 'string') return value.toWellFormed();
   if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) {
     throw new Error('Result contains a non-JSON value');
+  }
+}
+
+function jsonValue(key, value) {
+  checkJsonValue(key, value);
+  return typeof value === 'string' ? value.toWellFormed() : value;
+}
+
+function storageValue(key, value) {
+  checkJsonValue(key, value);
+  // Snapshots are replayed. Even localStorage keys travel as string values
+  // in { name, value } entries. Don't change them or expose them in errors.
+  if (typeof value === 'string' && !value.isWellFormed()) {
+    const field = key === 'name' ? 'name' : 'value';
+    throw new Error(`Cannot save storage state: unpaired UTF-16 surrogate in a storage ${field}`);
   }
   return value;
 }
@@ -219,8 +233,8 @@ function send(failed, metadata, body) {
 
 async function command(line) {
   try {
-    const { value, body } = await dispatch(JSON.parse(line));
-    if (!stopping) send(false, JSON.stringify(value ?? null, jsonValue), body);
+    const { value, body, replacer = jsonValue } = await dispatch(JSON.parse(line));
+    if (!stopping) send(false, JSON.stringify(value ?? null, replacer), body);
   } catch (error) {
     if (!stopping) send(true, String(error).slice(0, 32768));
   }
