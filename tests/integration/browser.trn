@@ -49,6 +49,35 @@ private async function check-framing; tab page
     catch playwright-error as problem
         assert; (problem.message.contains; 'Timeout')
 
+async function test-page-reads-with-unpaired-surrogates;
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        await tab.set-content; '<p>Keep me</p><p id="bad"></p>'
+        _ = await tab.evaluate; 'document.title = "T\ud800"; document.getElementById("bad").textContent = "P\udfff"; true'
+        assert-equal-string; (await tab.title;), "T\u{fffd}"
+        assert; ((await tab.content;).contains; "<p id=\"bad\">P\u{fffd}</p>")
+        paragraphs = tab.locator; 'p'
+        texts = await paragraphs.all-inner-texts;
+        assert-equal-int; texts.length, 2
+        assert-equal-string; texts[0], 'Keep me'
+        assert-equal-string; texts[1], "P\u{fffd}"
+        title = await tab.evaluate; 'document.title'
+        assert-equal-string; title.scalar, "T\u{fffd}"
+        result = await tab.evaluate; '({["k\ud800\udf48"]: "a\ud800b\udfff\ud800\udf48"})'
+        assert-equal-string; (result.field; "k\u{10348}").value.scalar, "a\u{fffd}b\u{fffd}\u{10348}"
+
+        invalid = list; '({["k\ud800"]: 1})', '[{"k\ufffd": 1, "k\udfff": 2}]'
+        for source in invalid
+            try
+                _ = await tab.evaluate; source
+                fail; 'Evaluation silently renamed a malformed object key'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'unpaired UTF-16 surrogate in an object key')
+        assert-equal-string; (await tab.title;), "T\u{fffd}"
+    finally
+        await driver.close;
+
 private async function form-actions; tab page
     markup = >>
         <label>Project <input placeholder="Title"></label>

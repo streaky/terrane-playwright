@@ -40,8 +40,6 @@ function registerPage(page) {
         batch.dropped++;
         return;
       }
-      // JS strings can contain lone UTF-16 surrogates; Terrane strings cannot.
-      if (event.text) event.text = event.text.toWellFormed();
       batch.size += size;
       batch.events.push(event);
     };
@@ -80,7 +78,7 @@ async function captureResponse(reply) {
   // A redirect or subsequent navigation can leave just the metadata. The
   // triggering action already succeeded; don't turn a failed read into a retry.
   const body = await reply.body().catch(error => {
-    value['body-error'] = String(error).slice(0, 32768).toWellFormed();
+    value['body-error'] = String(error).slice(0, 32768);
   });
   return { value, body };
 }
@@ -196,6 +194,10 @@ async function dispatch({ id, steps = [], method, args = [] }) {
 }
 
 function jsonValue(key, value) {
+  // Terrane strings cannot represent lone surrogates. Repair values, but
+  // never rename keys: two distinct properties could become the same field.
+  if (!key.isWellFormed()) throw new Error('Result contains an unpaired UTF-16 surrogate in an object key');
+  if (typeof value === 'string') return value.toWellFormed();
   if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) {
     throw new Error('Result contains a non-JSON value');
   }

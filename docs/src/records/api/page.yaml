@@ -44,6 +44,10 @@ documentation:
         original wire response. `set-viewport-size` changes this page's CSS
         viewport; both dimensions must be positive 32-bit integers. Resize
         before navigation if the initial layout determines what the site loads.
+
+        Page and locator reads preserve valid Unicode. Each unpaired UTF-16
+        surrogate in a JavaScript string becomes the replacement character
+        U+FFFD, without discarding the rest of the text or list.
   sections:
     - id: navigation
       title: Navigate, reload and install HTML
@@ -130,6 +134,9 @@ documentation:
             document argument, supply function source. It runs in the page, not
             in the Node host. Use [[playwright.guide.inspection#argument]] for
             values supplied by a user. The result must be JSON-compatible.
+            String values follow the same rule as other page reads, even inside
+            arrays and objects. An unpaired surrogate in an object key raises
+            `playwright-error` instead: replacing it could merge distinct keys.
 
             `screenshot` returns encoded image bytes, not a path or a Base64
             string. Use `png` or `jpeg`; quality is permitted only for JPEG

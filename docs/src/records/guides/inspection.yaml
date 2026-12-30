@@ -137,6 +137,12 @@ documentation:
             used only for a side effect should explicitly return a JSON value,
             such as `true`. An unresolved evaluation needs a command deadline;
             see [[playwright.guide.troubleshooting#deadlines]].
+
+            Page and locator evaluations replace unpaired UTF-16 surrogates
+            in string values with U+FFFD. If a property name contains one,
+            evaluation raises `playwright-error` rather than silently renaming
+            the property. To inspect such keys as values, return an array of
+            entries with `Object.entries` instead of the object.
     - id: devices
       title: Use keyboard focus and page coordinates
       blocks:
