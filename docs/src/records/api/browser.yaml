@@ -1,0 +1,250 @@
+format: 1
+id: playwright.api.browser
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Browser, context and launch options
+  title-style: text
+  summary: Launch a browser, configure its process and timeouts, create isolated contexts and manage cookies, tracing and closure.
+  tags: [playwright, api, browser, browser-context, launch-options, context-options]
+  blocks:
+    - type: markdown
+      markdown: |-
+        All public package names in this reference are imported from
+        `/streaky/playwright`. The signature blocks show the result before
+        the semicolon and parameters after it. Invoke `async function` members
+        with `await`. A type ending in `|none` admits absence. An omitted result
+        means there is no value to bind. The declarations are for reference;
+        do not paste them into the application as implementations.
+    - type: example
+      id: launch
+      title: Package entry point
+      language: terrane
+      mode: illustrative
+      source: |-
+        public async function launch browser; options launch-options|none = none
+    - type: markdown
+      markdown: |-
+        `launch;` uses the defaults below. To change selected values, construct
+        an options instance and pass it to `launch`. Each call starts one
+        independent browser session. Use [[playwright.guide.introduction]] to
+        prepare the driver and matching binaries first.
+  sections:
+    - id: launch-options
+      title: launch-options
+      blocks:
+        - type: example
+          id: configure-launch
+          title: Customize startup and retain fewer events
+          language: terrane
+          mode: illustrative
+          source: |-
+            options = instance launch-options; {
+                engine = 'chromium'
+                timeout-ms = 10000
+                command-timeout-ms = 45000
+                event-capacity = 64
+            }
+            driver = await launch; move options
+            try
+                print; (await driver.version;)
+            finally
+                await driver.close;
+        - type: table
+          id: launch-fields
+          title: Fields of launch-options
+          show-header: true
+          columns:
+            - { id: field, title: Field and type, cell: code }
+            - { id: default, title: Default, cell: code }
+            - { id: meaning, title: Meaning, cell: text }
+          rows:
+            - field: engine string
+              default: chromium
+              meaning: One of chromium, firefox or webkit. Select the engine you provisioned.
+            - field: headless bool
+              default: 'true'
+              meaning: Run without a visible window. A headed run requires an appropriate browser build and display.
+            - field: chromium-sandbox bool
+              default: 'true'
+              meaning: Sent only to Chromium. Keep the sandbox enabled for ordinary use.
+            - field: executable-path string|none
+              default: none
+              meaning: Browser executable override. With none, Playwright selects its installed build.
+            - field: args list of string
+              default: '[]'
+              meaning: Additional browser arguments, one item per argument. Not Node options or shell syntax.
+            - field: node string
+              default: node
+              meaning: Executable used to run the local JavaScript driver.
+            - field: driver string
+              default: "''"
+              meaning: Adapter file. An empty string uses the environment and then the working-directory default.
+            - field: timeout-ms int
+              default: '30000'
+              meaning: Launch timeout and initial context default for supported Playwright operations.
+            - field: command-timeout-ms int
+              default: '120000'
+              meaning: Host deadline for a single driver exchange. Independent of Playwright operation timeouts.
+            - field: event-capacity int
+              default: '256'
+              meaning: Per-page event count, from 0 to 4096 inclusive. Zero disables collection.
+        - type: markdown
+          markdown: |-
+            Timeouts supplied to the package are positive integer milliseconds
+            up to 2,147,483,647. Zero does not mean unlimited. See
+            [[playwright.guide.introduction#driver-path]] for runtime lookup and
+            [[playwright.guide.troubleshooting#deadlines]] for how the limits interact.
+    - id: browser
+      title: browser
+      blocks:
+        - type: example
+          id: browser-members
+          title: Methods on the value returned by launch
+          language: terrane
+          mode: illustrative
+          source: |-
+            function is-open bool;
+            async function version string;
+            async function new-context browser-context; options context-options|none = none
+            async function new-page page; options context-options|none = none
+            async function close;
+        - type: markdown
+          markdown: |-
+            `is-open` checks local session state, including an operation in
+            progress. It is not a browser round trip or an availability lock.
+            `version` queries the browser version, not the Playwright library
+            version. `new-context` creates a deliberately managed session;
+            `new-page` is a shortcut with a fresh, page-owned context. Use the
+            former to share a login across pages. Closing the browser releases
+            all remaining contexts. Repeated closure is safe.
+    - id: context-options
+      title: context-options
+      blocks:
+        - type: example
+          id: configure-context
+          title: Set the application origin and viewport on one session
+          language: terrane
+          mode: illustrative
+          source: |-
+            preferences = instance context-options; {
+                base-url = 'https://shop.test/'
+                width = 900
+                height = 600
+                device-scale-factor = 1.0
+                locale = 'en-GB'
+                color-scheme = 'light'
+            }
+            preferences.extra-http-headers.set; 'X-Test-Run', 'catalog'
+            context = await driver.new-context; move preferences
+            tab = await context.new-page;
+            await tab.fulfill-route; '**/catalog', '<title>Catalog</title>'
+            _ = await tab.goto; '/catalog'
+            print; (await tab.url;)
+            await context.close;
+        - type: table
+          id: context-fields
+          title: Fields on a newly constructed context-options value
+          show-header: true
+          columns:
+            - { id: field, title: Field and type, cell: code }
+            - { id: default, title: Default, cell: code }
+            - { id: meaning, title: Meaning, cell: text }
+          rows:
+            - field: base-url string|none
+              default: none
+              meaning: Base for relative navigation and API client URLs. Use an absolute URL when absent.
+            - field: width int
+              default: '1280'
+              meaning: Initial viewport width in CSS pixels, a positive 32-bit integer.
+            - field: height int
+              default: '720'
+              meaning: Initial viewport height in CSS pixels, a positive 32-bit integer.
+            - field: device-scale-factor float
+              default: '1.0'
+              meaning: Positive finite ratio of device pixels to CSS pixels.
+            - field: locale string|none
+              default: none
+              meaning: Browser locale override, for example en-GB.
+            - field: color-scheme string|none
+              default: none
+              meaning: Preferred scheme override, for example light or dark.
+            - field: extra-http-headers map of string, string
+              default: '{}'
+              meaning: Additional headers for the context. Avoid credentials that could be sent to unrelated origins.
+            - field: storage-state document-value|none
+              default: none
+              meaning: Initial state as a document object, not a filename. See the storage-state method below.
+            - field: accept-downloads bool
+              default: 'true'
+              meaning: Allow downloads for pages in this context.
+            - field: ignore-https-errors bool
+              default: 'false'
+              meaning: Leave TLS certificate verification enabled unless a controlled test requires otherwise.
+        - type: markdown
+          markdown: |-
+            Omitted context options send no explicit overrides. An options
+            instance sends its concrete defaults and any present optional
+            fields. `document-value` comes from `/core/documents`. A base URL
+            is not a network restriction: a leading slash replaces its path,
+            and a fully qualified URL can target another origin.
+    - id: context
+      title: browser-context
+      blocks:
+        - type: example
+          id: context-members
+          title: Context-specific methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function new-page page;
+            async function cookies document-value;
+            async function clear-cookies;
+            async function storage-state document-value;
+            async function start-tracing; screenshots bool = true, snapshots bool = true, sources bool = false
+            async function stop-tracing; path string
+        - type: markdown
+          markdown: |-
+            `new-page` opens a tab using this context's settings. `cookies`
+            returns a document list. `clear-cookies` clears this context's
+            cookie jar. `storage-state` returns an object for initializing
+            another context. It raises `playwright-error` if a storage name
+            or value contains an unpaired UTF-16 surrogate, rather than
+            returning a modified snapshot. See [[playwright.guide.sessions#snapshot]].
+
+            Tracing is context-wide. Start before the first interesting action,
+            then stop with the desired archive path **before closing**. See
+            [[playwright.guide.files#tracing]]. A context also supports
+            [[playwright.api.network#shared|request, routing, timeout and close]].
+            Closing it invalidates its pages and locators, not sibling contexts.
+    - id: errors
+      title: playwright-error and ownership
+      blocks:
+        - type: markdown
+          markdown: |-
+            `playwright-error` implements `throwable` and carries a `message`
+            string. Catch it by type; do not depend on upstream wording as an
+            error code. An HTTP error status is data unless an operation itself
+            fails. See [[playwright.guide.troubleshooting#recovery]].
+
+            Browser-derived handles share one driver. Copying a handle does not
+            clone the session. Await only one command at a time per browser.
+            Closing a handle affects other references to the same resource.
+            The final shared owner also performs cleanup, but an explicit
+            `finally` makes release deterministic and surfaces shutdown errors.
+  see-also:
+    - playwright.api.page
+    - playwright.api.network
+    - playwright.guide.sessions
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

@@ -1,0 +1,201 @@
+format: 1
+id: playwright.api.page
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Page, navigation and events
+  title-style: text
+  summary: Read a page, navigate its history, choose a readiness condition, inspect JSON results, capture screenshots and drain browser events.
+  tags: [playwright, api, page, navigation-response, event-batch, browser-event]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Obtain a `page` from a browser, a context or a popup-producing click.
+        It also has the [[playwright.api.locator#queries|locator queries]] and
+        [[playwright.api.network#shared|network and lifetime methods]]. Local
+        accessors return handles synchronously; browser operations are async.
+    - type: example
+      id: accessors
+      title: Page accessors and state
+      language: terrane
+      mode: illustrative
+      source: |-
+        function context browser-context;
+        function mouse mouse;
+        function keyboard keyboard;
+        async function is-closed bool;
+        async function title string;
+        async function url string;
+        async function content string;
+        async function set-viewport-size; width int, height int
+    - type: markdown
+      markdown: |-
+        `context` returns the existing session, not another browser profile.
+        `mouse` and `keyboard` target this page. `is-closed` reports a closed
+        page or session. `content` reads the current document HTML, not the
+        original wire response. `set-viewport-size` changes this page's CSS
+        viewport; both dimensions must be positive 32-bit integers. Resize
+        before navigation if the initial layout determines what the site loads.
+
+        Page and locator reads preserve valid Unicode. Each unpaired UTF-16
+        surrogate in a JavaScript string becomes the replacement character
+        U+FFFD, without discarding the rest of the text or list.
+  sections:
+    - id: navigation
+      title: Navigate, reload and install HTML
+      blocks:
+        - type: example
+          id: navigation-members
+          title: Page navigation methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function goto navigation-response|none; url string, wait-until string = 'load', timeout-ms int|none = none
+            async function reload navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+            async function go-back navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+            async function go-forward navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
+            async function set-content; html string, wait-until string = 'load', timeout-ms int|none = none
+        - type: markdown
+          markdown: |-
+            A `navigation-response` has `url string`, `status int` and a
+            synchronous `ok;` returning true for 200–299. It is not an
+            `api-response` and has no body. The result can be `none`, for
+            example when no history entry exists or a fragment navigation
+            produces no new HTTP response. Use a presence check before reading
+            the result. A 404 or 500 alone does not throw; a failed connection
+            or exceeded navigation timeout can.
+
+            `set-content` installs HTML without making an HTTP request for the
+            document. Its scripts and subresources can still run and use the
+            network. For an origin with relative resources or cookies, consider
+            a [[playwright.guide.network#trigger|fulfilled navigation]] instead.
+    - id: waits
+      title: Wait for a URL, load state, expression or response
+      blocks:
+        - type: example
+          id: wait-members
+          title: Page wait methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function wait-for-url; pattern string, wait-until string = 'load', timeout-ms int|none = none
+            async function wait-for-load-state; state string = 'load', timeout-ms int|none = none
+            async function wait-for-function; expression string, timeout-ms int|none = none
+            async function wait-for-response api-response; pattern string, timeout-ms int|none = none
+            async function goto-for-response api-response; url string, pattern string, timeout-ms int|none = none
+        - type: table
+          id: milestones
+          title: Which load milestone do you need?
+          show-header: true
+          columns:
+            - { id: state, title: Value, cell: code }
+            - { id: meaning, title: Milestone, cell: text }
+          rows:
+            - state: commit
+              meaning: The response was received and the document started loading. For navigation and URL waits, not wait-for-load-state.
+            - state: domcontentloaded
+              meaning: The document fired DOMContentLoaded. Application data may still be arriving.
+            - state: load
+              meaning: The load event fired. This is the default, not proof of application readiness.
+            - state: networkidle
+              meaning: Playwright observed network quiet. Prefer the specific visible result over relying on unrelated traffic stopping.
+        - type: markdown
+          markdown: |-
+            `wait-for-url` observes the main frame and can match an already
+            reached URL. `wait-for-function` waits for a truthy page expression
+            and returns no value. For user-visible results, prefer a locator's
+            `wait-for`. `wait-for-response` observes future traffic only;
+            `goto-for-response` arms that waiter before navigation. Both return
+            the matching [[playwright.api.network#response|HTTP response]].
+            For a click, use [[playwright.api.locator#triggers]]. See
+            [[playwright.guide.network#patterns]] for URL pattern syntax.
+    - id: inspection
+      title: Evaluate and capture
+      blocks:
+        - type: example
+          id: capture-members
+          title: JSON and binary results
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function evaluate document-value; expression string, argument document-value|none = none
+            async function screenshot bytes; full-page bool = false, format string = 'png', quality int|none = none, scale string = 'device'
+        - type: markdown
+          markdown: |-
+            `evaluate` with no argument evaluates expression text. With a
+            document argument, supply function source. It runs in the page, not
+            in the Node host. Use [[playwright.guide.inspection#argument]] for
+            values supplied by a user. The result must be JSON-compatible.
+            String values follow the same rule as other page reads, even inside
+            arrays and objects. An unpaired surrogate in an object key raises
+            `playwright-error` instead: replacing it could merge distinct keys.
+
+            `screenshot` returns encoded image bytes, not a path or a Base64
+            string. Use `png` or `jpeg`; quality is permitted only for JPEG
+            and ranges from 0 through 100. Scale `css` gives one pixel per CSS
+            pixel; `device` uses device resolution. The default captures the
+            viewport. `full-page` captures the current document extent; it does
+            not scroll to load missing items. See [[playwright.guide.files#screenshots]].
+    - id: events
+      title: Drain page observations
+      blocks:
+        - type: example
+          id: event-members
+          title: Page method and returned records
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function events event-batch;
+
+            public class event-batch
+                events list of browser-event
+                dropped int
+
+            public class browser-event
+                kind string
+                url string
+                method string
+                status int
+                text string
+                level string
+        - type: table
+          id: event-kinds
+          title: Interpret fields by kind
+          show-header: true
+          columns:
+            - { id: kind, title: Kind, cell: code }
+            - { id: fields, title: Relevant fields, cell: code-list }
+            - { id: meaning, title: Meaning, cell: text }
+          rows:
+            - { kind: console, fields: [level, text], meaning: Browser console type and message. }
+            - { kind: pageerror, fields: [text], meaning: Uncaught page exception message. }
+            - { kind: request, fields: [method, url], meaning: Outgoing browser request. }
+            - { kind: response, fields: [status, url], meaning: HTTP response including error statuses. }
+            - { kind: requestfailed, fields: [method, url, text], meaning: Request failed at the transport level. }
+        - type: markdown
+          markdown: |-
+            Each call consumes the currently retained events for this page and
+            resets `dropped`. Only interpret fields belonging to the reported
+            kind. Events do not include response bodies. If `dropped` is nonzero,
+            the list is incomplete; see [[playwright.guide.troubleshooting#limits]].
+            Closing the page is not a final drain. Collect evidence first.
+
+            Event messages preserve valid Unicode. An unpaired UTF-16 surrogate
+            in JavaScript text becomes the replacement character U+FFFD, not a
+            dropped event. Other messages in the batch are unaffected.
+  see-also:
+    - playwright.guide.network
+    - playwright.api.input
+    - playwright.api.locator
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

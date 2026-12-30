@@ -1,0 +1,165 @@
+format: 1
+id: playwright.tutorial.browser-tests
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Run browser checks with terrane test
+  title-style: text
+  summary: Add a discoverable integration test, supply the driver in an isolated process and plan for CI timeouts and artifacts.
+  tags: [playwright, tutorial, testing, ci]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Use Terrane's normal test discovery and assertions. The test below
+        changes a checkbox and checks a visible confirmation. A page that
+        renders the control but forgets to update the confirmation should fail.
+        No separate Playwright Test runner, configuration file or web server is
+        involved.
+  sections:
+    - id: case
+      title: Add an integration test
+      blocks:
+        - type: markdown
+          markdown: |-
+            Use the `browser-check` project from [[playwright.tutorial.first-script#project]].
+            Keep the existing manifest and `src/main.trn`. Add the file below
+            under `tests/integration`. That is a default discovery root, so no
+            extra test configuration is needed. The test inherits `process`
+            from the application profile. If you explicitly restrict
+            `[testing.profile]`, include `process` there too.
+        - type: example
+          id: opt-in
+          title: tests/integration/preferences.trn
+          language: terrane
+          mode: illustrative
+          source: |-
+            namespace tests/preferences
+
+            from /core/testing import
+                assert, assert-equal-string, deny, test-arguments, test-infrastructure-failure
+            from /streaky/playwright import launch, launch-options
+
+            async function test-newsletter-preference;
+                args = test-arguments;
+                if args.length == 0
+                    throw test-infrastructure-failure; 'Supply an absolute driver path with --argument'
+                options = instance launch-options; {
+                    driver = args[0].text
+                    timeout-ms = 5000
+                    command-timeout-ms = 15000
+                }
+                driver = await launch; move options
+                try
+                    tab = await driver.new-page;
+                    html = >>
+                        <label><input type="checkbox" onchange="notice.hidden = !this.checked">Newsletter</label>
+                        <p id="notice" hidden>Subscribed</p>
+                    await tab.set-content; move html
+                    toggle = tab.get-by-role; 'checkbox', 'Newsletter'
+                    notice = tab.get-by-text; 'Subscribed', exact = true
+                    deny; (await toggle.is-checked;)
+                    deny; (await notice.is-visible;)
+                    await toggle.check;
+                    await notice.wait-for;
+                    assert; (await toggle.is-checked;)
+                    assert-equal-string; (await notice.inner-text;), 'Subscribed'
+                    await toggle.uncheck;
+                    await notice.wait-for; 'hidden'
+                finally
+                    await driver.close;
+        - type: markdown
+          markdown: |-
+            Keep the function at namespace level, parameterless and named
+            `test-*`. A missing prerequisite is an infrastructure error, not
+            a failed assertion about the product. A failed browser operation
+            or assertion escapes the body after `finally` has run. Do not catch
+            it just to print it: a test that returns normally can pass.
+    - id: run
+      title: Run the case from the consumer directory
+      blocks:
+        - type: example
+          id: invoke
+          title: From browser-check with the sibling checkout prepared
+          language: sh
+          mode: illustrative
+          source: |-
+            terrane test . --tier integration --list
+            terrane test . --tier integration --filter newsletter --timeout 60s \
+              --argument "$PWD/../playwright/.trn/playwright/driver.cjs"
+        - type: markdown
+          markdown: |-
+            Expect one passing case named `test-newsletter-preference`. Each
+            case runs in its own working directory and controlled environment.
+            The shell expands `$PWD` **before** the runner starts. The case
+            reads that path through `test-arguments`; it does not assume an
+            environment export survived isolation.
+
+            For a team with a fixed checkout layout, `test-package-root;`
+            returns the absolute test package directory, or `none` outside
+            the test context. Resolve sibling paths from that directory, not
+            from the ephemeral working directory. For independently installed
+            drivers, prefer the explicit argument above.
+    - id: ci
+      title: Keep CI failures useful
+      blocks:
+        - type: markdown
+          markdown: |-
+            - Prepare the driver and browser before the suite, not once per case.
+              Supply an absolute `node` path in `launch-options` if the runner
+              cannot find the intended Node installation.
+            - The test deadline covers startup, **all** operations and cleanup.
+              The default is 30 seconds per case. Allow enough time for the
+              [[playwright.guide.troubleshooting#deadlines|inner deadlines]]
+              to report the cause before the runner terminates the process.
+            - `--jobs` controls process parallelism. Budget for a browser per
+              concurrent case. Within one browser, await each operation before
+              starting another, even if it targets a different tab.
+            - Relative downloads and traces inside the case directory are
+              temporary. To retain evidence, pass a trusted, writable absolute
+              destination with a unique name per case and run. Restrict access
+              to the resulting files. Use `--show-output` for captured output
+              and `--report` for a machine-readable test report.
+    - id: package-suite
+      title: Run this library's own suite
+      blocks:
+        - type: markdown
+          markdown: |-
+            The following commands run from the **playwright library**, not the
+            consumer. Its integration cases locate the driver under their own
+            package root. Their optional arguments are therefore different:
+            first the engine, then the browser executable override. The unit
+            tier needs no Node installation or browser.
+        - type: example
+          id: package-checks
+          title: Verify the package with the default Chromium shell
+          language: sh
+          mode: illustrative
+          source: |-
+            terrane check .
+            terrane test . --tier unit
+            ./tools/setup.sh
+            terrane test . --tier integration --timeout 60s
+        - type: example
+          id: alternate-engine
+          title: Select a prepared alternative engine
+          language: sh
+          mode: illustrative
+          source: |-
+            ./tools/setup.sh firefox
+            terrane test . --tier integration --timeout 60s --argument firefox
+  see-also:
+    - playwright.tutorial.http-workflow
+    - playwright.guide.files
+    - playwright.guide.troubleshooting
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

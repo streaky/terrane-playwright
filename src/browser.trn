@@ -1,0 +1,140 @@
+namespace streaky/playwright
+
+from /core/collections import list, map
+from /core/documents import document-value, make-document-string as string-value
+
+public class launch-options
+    engine string = 'chromium'
+    headless bool = true
+    chromium-sandbox bool = true
+    executable-path string|none
+    args list of string
+    timeout-ms int = 30000
+    command-timeout-ms int = 120000
+    event-capacity int = 256
+    node string = 'node'
+    driver string
+
+public class context-options
+    base-url string|none
+    width int = 1280
+    height int = 720
+    device-scale-factor float = 1.0
+    locale string|none
+    color-scheme string|none
+    extra-http-headers map of string, string
+    storage-state document-value|none
+    accept-downloads bool = true
+    ignore-https-errors bool
+
+private function viewport document-value; width int, height int
+    if width <= 0 or height <= 0 or width > 2147483647 or height > 2147483647
+        throw playwright-error; 'Viewport dimensions must be positive 32-bit integers'
+    size = instance parameters;
+    size.integer; 'width', width
+    size.integer; 'height', height
+    return size.finish;
+
+private function context-parameters document-value; options context-options|none
+    fields = instance parameters;
+    if options != none
+        if options.device-scale-factor <= 0.0
+            throw playwright-error; 'Device scale factor must be positive'
+        fields.add; 'viewport', (viewport; options.width, options.height)
+        fields.add; 'deviceScaleFactor', (decimal; options.device-scale-factor)
+        fields.text; 'baseURL', options.base-url
+        fields.text; 'locale', options.locale
+        fields.text; 'colorScheme', options.color-scheme
+        fields.flag; 'acceptDownloads', options.accept-downloads
+        fields.flag; 'ignoreHTTPSErrors', options.ignore-https-errors
+        fields.add; 'extraHTTPHeaders', (string-map; options.extra-http-headers)
+        state = options.storage-state
+        if state != none
+            if state.kind != 'map'
+                throw playwright-error; 'Storage state must be a document object, not a file path'
+            fields.add; 'storageState', move state
+    return fields.finish;
+
+private function launch-parameters list of document-value; options ref launch-options
+    engine = options.engine
+    if engine != 'chromium' and engine != 'firefox' and engine != 'webkit'
+        throw playwright-error; 'Unknown Playwright browser: ' + engine
+    if options.command-timeout-ms <= 0 or options.command-timeout-ms > 2147483647
+        throw playwright-error; 'Command timeout must be a positive 32-bit millisecond count'
+    if options.event-capacity < 0 or options.event-capacity > 4096
+        throw playwright-error; 'Event capacity must be between 0 and 4096'
+    fields = with-timeout; options.timeout-ms
+    fields.flag; 'headless', options.headless
+    fields.text; 'executablePath', options.executable-path
+    fields.add; 'args', (string-array; options.args)
+    if engine == 'chromium'
+        fields.flag; 'chromiumSandbox', options.chromium-sandbox
+    return list; (string-value; engine), (fields.finish;), (number; options.event-capacity)
+
+public async function launch browser; options launch-options|none = none
+    settings = instance launch-options;
+    if options != none
+        settings = move options
+    arguments = launch-parameters; settings
+    child = await start-driver; settings.node, (driver-path; settings.driver)
+    session = shared ref (instance driver-session; move child, settings.command-timeout-ms)
+    remote = instance target; session, 0
+    _ = await invoke; remote, 'launch', move arguments
+    return instance browser; move remote
+
+public class browser
+    private remote target
+
+    private function construct; remote target
+        this.remote = move remote
+
+    function is-open bool;
+        return this.remote.session.is-open;
+
+    async function version string;
+        result = await invoke; this.remote, 'version'
+        return result.text;
+
+    async function new-context browser-context; options context-options|none = none
+        remote = this.remote
+        result = await invoke; remote, 'newContext', (list; (context-parameters; move options))
+        return instance browser-context; (instance target; remote.session, (result.integer;))
+
+    async function new-page page; options context-options|none = none
+        remote = this.remote
+        result = await invoke; remote, 'newPage', (list; (context-parameters; move options))
+        return opened-page; remote.session, move result
+
+    async function close;
+        session = this.remote.session
+        await session.close;
+
+public class browser-context uses network-controls
+    private function construct; remote target
+        this.remote = move remote
+
+    async function new-page page;
+        remote = this.remote
+        result = await invoke; remote, 'newPage'
+        return opened-page; remote.session, move result
+
+    async function clear-cookies;
+        _ = await invoke; this.remote, 'clearCookies'
+
+    async function cookies document-value;
+        result = await invoke; this.remote, 'cookies'
+        return result.document;
+
+    async function storage-state document-value;
+        result = await invoke; this.remote, 'storageState'
+        return result.document;
+
+    async function start-tracing; screenshots bool = true, snapshots bool = true, sources bool = false
+        settings = instance parameters;
+        settings.flag; 'screenshots', screenshots
+        settings.flag; 'snapshots', snapshots
+        settings.flag; 'sources', sources
+        _ = await invoke; this.remote, 'traceStart', (list; (settings.finish;))
+
+    async function stop-tracing; path string
+        _ = await invoke; this.remote, 'traceStop', (list; (string-value; path))

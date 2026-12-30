@@ -1,0 +1,343 @@
+namespace tests/playwright
+
+from /core/collections import map
+from /core/encodings import utf8
+from /core/networking import listen-tcp, tcp-listener
+from /core/testing import assert, deny, assert-equal-int, assert-equal-string, fail
+from /streaky/playwright import api-response, launch, context-options, request-options, playwright-error, page
+
+private async function routes; tab page
+    html = >>
+        <title>Workbench</title><button onclick="fetch('/result')">Build</button>
+        <script>console.info('Starting'); throw new Error('fixture exception')</script>
+    await tab.fulfill-route; '**/work', html
+    await tab.fulfill-route; '**/result', '{"state":"ready"}', 'application/json', 201
+    await tab.abort-route; '**/blocked'
+    opened = await tab.goto; '/work', 'domcontentloaded'
+    if opened != none
+        assert-equal-int; opened.status, 200
+        assert-equal-string; opened.url, 'https://studio.test/work'
+    else
+        fail; 'Expected HTTP navigation metadata'
+    await tab.wait-for-load-state;
+    build = tab.get-by-role; 'button', 'Build'
+    reply = await build.click-for-response; '**/result'
+    assert-equal-int; reply.status, 201
+    assert-equal-string; ((reply.json;).field; 'state').value.scalar, 'ready'
+    blocked = await tab.evaluate; 'fetch("/blocked").then(() => false, () => true)'
+    assert-equal-string; blocked.scalar, 'true'
+    batch = await tab.events;
+    saw-console = false
+    saw-failure = false
+    saw-response = false
+    saw-error = false
+    for event in batch.events
+        if event.kind == 'console' and event.text == 'Starting'
+            saw-console = true
+        if event.kind == 'requestfailed' and (event.url.contains.end; '/blocked')
+            saw-failure = true
+        if event.kind == 'response' and event.status == 201
+            saw-response = true
+        if event.kind == 'pageerror' and (event.text.contains; 'fixture exception')
+            saw-error = true
+    assert; saw-console and saw-failure and saw-response and saw-error
+    await tab.unroute; '**/blocked'
+    await tab.fulfill-route; '**/blocked', 'back online', 'text/plain'
+    restored = await tab.evaluate; 'fetch("/blocked").then(r => r.text())'
+    assert-equal-string; restored.scalar, 'back online'
+    await tab.fulfill-route; '**/missing', 'Not found', 'text/plain', 404
+    missing = await tab.goto; '/missing'
+    if missing != none
+        assert-equal-int; missing.status, 404
+        deny; (missing.ok;)
+    else
+        fail; 'HTTP errors must still report their status'
+    _ = await tab.go-back;
+    await tab.wait-for-url; '**/work'
+    _ = await tab.reload;
+    assert-equal-string; (await tab.title;), 'Workbench'
+    await tab.fulfill-route; '**/bootstrap', '<script>fetch("/result")</script>'
+    initial = await tab.goto-for-response; '/bootstrap', '**/result'
+    assert-equal-int; initial.status, 201
+    assert-equal-string; (initial.text;), '{"state":"ready"}'
+    try
+        _ = await tab.wait-for-response; '**/result', 100
+        fail; 'A future response wait replayed a previous response'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'Timeout')
+
+async function test-cancelled-navigation-retires-open-pages;
+    listener = await listen-tcp; '127.0.0.1:0'
+    url = 'http://' + listener.local-address + '/pending'
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        # Wait for an actual connection, not a delay on the test clock. No
+        # response is sent, so the navigation is still pending at cancellation.
+        select
+            case accepted = await listener.accept;
+                deny; accepted.failed
+            case await tab.goto; url
+                fail; 'Navigation completed without a response'
+        deny; (driver.is-open;)
+        assert; (await tab.is-closed;)
+    finally
+        await driver.close;
+
+async function test-navigation-network-events-and-close;
+    driver = await launch; (settings;)
+    try
+        options = instance context-options; { base-url = 'https://studio.test' }
+        context = await driver.new-context; move options
+        await context.set-default-timeout; 5000
+        tab = await context.new-page;
+        await routes; tab
+        stale = tab.get-by-text; 'Build'
+        await context.close;
+        await context.close;
+        try
+            _ = await stale.count;
+            fail; 'Closed context left its locators usable'
+        catch playwright-error as problem
+            assert; (problem.message.contains; 'closed')
+        other = await driver.new-page;
+        await other.set-content; '<title>Alive</title>'
+        assert-equal-string; (await other.title;), 'Alive'
+    finally
+        await driver.close;
+
+async function test-event-overflow-and-drain;
+    options = settings;
+    options.event-capacity = 2
+    driver = await launch; move options
+    try
+        tab = await driver.new-page;
+        _ = await tab.evaluate; 'console.log("ok"); console.log("\ud800|\udfff|\ud800\udf48"); true'
+        messages = await tab.events;
+        assert-equal-int; messages.dropped, 0
+        assert-equal-int; messages.events.length, 2
+        assert-equal-string; messages.events[0].text, 'ok'
+        assert-equal-string; messages.events[1].text, "\u{fffd}|\u{fffd}|\u{10348}"
+        _ = await tab.evaluate; 'for (let i=0; i<5; ++i) console.log(i); true'
+        batch = await tab.events;
+        assert-equal-int; batch.events.length, 2
+        assert-equal-string; batch.events[0].text, '0'
+        assert-equal-int; batch.dropped, 3
+        empty = await tab.events;
+        assert-equal-int; empty.events.length, 0
+        assert-equal-int; empty.dropped, 0
+    finally
+        await driver.close;
+
+# The API client stops at /session. A browser follows the same redirect,
+# so the loopback server must also handle the subsequent GET.
+private async function serve-request string; listener ref tcp-listener
+    accepted = await listener.accept;
+    if accepted.failed
+        fail; accepted.message
+    stream = move accepted.value
+    request = ''
+    while not (request.contains; "\r\n\r\n") or ((request.contains.start; 'POST /session ') and not (request.contains.end; 'project=Red+%26+Blue'))
+        chunk = await stream.read-async; 8192
+        if chunk.failed or chunk.end or request.bytes.length > 32768
+            fail; 'Incomplete form request'
+        request = request + (chunk.data.decode; utf8)
+    if (request.contains.start; 'POST /session ') or (request.contains.start; 'GET /start ')
+        reply = b'HTTP/1.1 303 See Other\r\nLocation: /next\r\nSet-Cookie: first=one; Path=/\r\nSet-Cookie: second=two; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved'
+    else if request.contains.start; 'GET /next '
+        reply = b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Next</title>'
+    else
+        reply = b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+    sent = await stream.write-all-async; move reply
+    deny; sent.failed
+    stream.close;
+    return move request
+
+private async function accept-form string; listener tcp-listener
+    return await serve-request; listener
+
+private async function serve-redirects; listener tcp-listener
+    while true
+        _ = await serve-request; listener
+
+private function check-redirect; reply ref api-response, url string
+    assert-equal-int; reply.status, 303
+    assert-equal-string; reply.url, url
+    assert-equal-string; (reply.header-values; 'location')[0], '/next'
+    assert; reply.body-error != none
+    try
+        _ = reply.text;
+        fail; 'Missing body decoded as empty text'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'body is unavailable')
+    try
+        _ = reply.json;
+        fail; 'Missing body decoded as JSON'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'body is unavailable')
+
+private async function capture-redirects; tab page, origin string
+    form = >>
+        <form method="post" action="/session">
+          <input name="project" value="Red &amp; Blue"><button>Save</button>
+        </form>
+    await tab.fulfill-route; origin + '/view', move form
+    _ = await tab.goto; origin + '/view'
+    save = tab.get-by-role; 'button', 'Save'
+    posted = await save.click-for-response; '**/session'
+    check-redirect; posted, origin + '/session'
+    await tab.wait-for-url; origin + '/next'
+    assert-equal-string; (await tab.title;), 'Next'
+
+    navigated = await tab.goto-for-response; origin + '/start', '**/start'
+    check-redirect; navigated, origin + '/start'
+    assert-equal-string; (await tab.url;), origin + '/next'
+
+    # Repeated page traffic lets a future-only waiter observe the next request
+    # without relying on a particular delay between driver commands.
+    _ = await tab.evaluate; 'window.refresh = setInterval(() => fetch("/start"), 100); true'
+    observed = await tab.wait-for-response; '**/start'
+    _ = await tab.evaluate; 'clearInterval(window.refresh); true'
+    check-redirect; observed, origin + '/start'
+
+private async function capture-bodies; tab page, origin string
+    await tab.fulfill-route; '**/empty', '', 'text/plain', 204
+    await tab.set-content; '<button onclick="fetch(`/empty`)">Clear</button>'
+    clear = tab.get-by-text; 'Clear'
+    empty = await clear.click-for-response; '**/empty'
+    assert-equal-int; empty.status, 204
+    assert; empty.body-error == none
+    assert-equal-string; (empty.text;), ''
+
+    await tab.fulfill-route; '**/receipt', '<title>Receipt</title>'
+    await tab.set-content; '<form method="post" action="/receipt"><button>Send</button></form>'
+    send = tab.get-by-text; 'Send'
+    receipt = await send.click-for-response; '**/receipt'
+    assert-equal-int; receipt.status, 200
+    assert-equal-string; (receipt.text;), '<title>Receipt</title>'
+
+    # Whether the browser still has the fetch body after navigation is
+    # engine-dependent. The matched response must survive either way.
+    await tab.fulfill-route; '**/api', 'saved', 'text/plain'
+    await tab.set-content; '<button onclick="fetch(`/api`).then(() => location.href = `/next`)">Leave</button>'
+    leave = tab.get-by-text; 'Leave'
+    saved = await leave.click-for-response; '**/api'
+    await tab.wait-for-url; origin + '/next'
+    assert-equal-int; saved.status, 200
+    assert-equal-string; saved.url, origin + '/api'
+    if saved.body-error == none
+        assert-equal-string; (saved.text;), 'saved'
+
+private async function capture-workflow; tab page, origin string
+    await capture-redirects; tab, origin
+    await capture-bodies; tab, origin
+
+async function test-browser-captures-preserve-metadata-and-distinguish-empty-bodies;
+    driver = await launch; (settings;)
+    try
+        listener = await listen-tcp; '127.0.0.1:0'
+        origin = 'http://' + listener.local-address
+        tab = await driver.new-page;
+        select
+            case await serve-redirects; move listener
+                fail; 'Redirect server stopped prematurely'
+            case await capture-workflow; tab, origin
+                assert-equal-string; (await tab.title;), 'Next'
+    finally
+        await driver.close;
+
+private async function submit; listener tcp-listener, tab page, origin string
+    api = tab.request;
+    form map of string, string = map;
+    form.set; 'project', 'Red & Blue'
+    options = instance request-options; {
+        form = move form
+        max-redirects = 0
+    }
+    options.headers.set; 'X-Fixture', 'custom'
+    scope = task-scope;
+    worker = scope.spawn; (accept-form; move listener)
+    try
+        reply = await api.post; origin + '/session', move options
+    finally
+        scope.cancel;
+        outcome = await scope.join; worker
+    observed = outcome.value
+    if observed != none
+        assert; (observed.contains; 'POST /session HTTP/1.1')
+        assert; (observed.contains; 'client=browser')
+        assert; ((observed.lower;).contains; 'x-fixture: custom')
+    else
+        fail; 'The server did not receive the browser form'
+    assert-equal-int; reply.status, 303
+    assert; reply.body-error == none
+    assert-equal-string; (reply.text;), 'moved'
+    cookies = reply.header-values; 'SET-COOKIE'
+    assert-equal-int; cookies.length, 2
+    assert; (cookies[0].contains; 'first=one')
+    assert; (cookies[1].contains; 'second=two')
+
+private async function reject-lossy-snapshot; tab page, field string
+    context = tab.context;
+    try
+        _ = await context.storage-state;
+        fail; 'Storage snapshot silently changed a ' + field
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'unpaired UTF-16 surrogate in a storage ' + field)
+        deny; (problem.message.contains; 'private')
+
+async function test-storage-state-rejects-unpaired-surrogates;
+    driver = await launch; (settings;)
+    try
+        url = 'https://account.test/inbox'
+        tab = await driver.new-page;
+        await tab.fulfill-route; url, '<title>Inbox</title>'
+        _ = await tab.goto; url
+        # Replacing the malformed name would collide with a real U+FFFD key.
+        _ = await tab.evaluate; 'localStorage.setItem("private\ufffd", "keep"); localStorage.setItem("private\ud800", "other"); true'
+        await reject-lossy-snapshot; tab, 'name'
+        original = await tab.evaluate; 'localStorage.getItem("private\ud800")'
+        assert-equal-string; original.scalar, 'other'
+
+        _ = await tab.evaluate; 'localStorage.removeItem("private\ud800"); localStorage.setItem("entry", "private\udfff"); true'
+        await reject-lossy-snapshot; tab, 'value'
+        unchanged = await tab.evaluate; 'localStorage.getItem("entry") === "private\udfff"'
+        assert-equal-string; unchanged.scalar, 'true'
+
+        _ = await tab.evaluate; 'localStorage.setItem("entry", "\ud800\udf48"); true'
+        context = tab.context;
+        saved = await context.storage-state;
+        restored = await driver.new-page; (instance context-options; { storage-state = saved })
+        await restored.fulfill-route; url, '<title>Inbox</title>'
+        _ = await restored.goto; url
+        kept = await restored.evaluate; 'localStorage.getItem("private\ufffd")'
+        assert-equal-string; kept.scalar, 'keep'
+        paired = await restored.evaluate; 'localStorage.getItem("entry")'
+        assert-equal-string; paired.scalar, "\u{10348}"
+    finally
+        await driver.close;
+
+async function test-request-shares-only-its-own-browser-context;
+    driver = await launch; (settings;)
+    try
+        listener = await listen-tcp; '127.0.0.1:0'
+        origin = 'http://' + listener.local-address
+        context = await driver.new-context;
+        await context.fulfill-route; origin + '/view', '<title>Session</title>'
+        tab = await context.new-page;
+        _ = await tab.goto; origin + '/view'
+        _ = await tab.evaluate; 'document.cookie = "client=browser; Path=/"'
+        await submit; move listener, tab, origin
+        other = await context.new-page;
+        _ = await other.goto; origin + '/view'
+        cookies = await other.evaluate; 'document.cookie'
+        assert; (cookies.scalar.contains; 'second=two')
+        guest = await driver.new-context;
+        assert-equal-string; (await guest.cookies;).encoded, '[]'
+        saved = await context.storage-state;
+        restored = await driver.new-context; (instance context-options; { storage-state = saved })
+        await context.clear-cookies;
+        assert-equal-string; (await context.cookies;).encoded, '[]'
+        assert-equal-int; ((await restored.cookies;).length;), 3
+    finally
+        await driver.close;

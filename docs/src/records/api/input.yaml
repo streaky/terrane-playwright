@@ -1,0 +1,124 @@
+format: 1
+id: playwright.api.input
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Keyboard and mouse
+  title-style: text
+  summary: Send keys to the focused control, insert text, move the pointer, click, drag and scroll in viewport coordinates.
+  tags: [playwright, api, mouse, keyboard, input]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Obtain the devices synchronously with `tab.keyboard;` and `tab.mouse;`.
+        Device operations are awaited on the same browser connection as the page.
+        Unlike a locator action, a coordinate click does not re-find the intended
+        element after a layout change. Prefer [[playwright.api.locator#actions]]
+        unless focus, key delivery or pointer movement is itself being tested.
+  sections:
+    - id: keyboard
+      title: keyboard
+      blocks:
+        - type: example
+          id: keyboard-members
+          title: Keyboard methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function press; key string
+            async function down; key string
+            async function up; key string
+            async function type-text; text string
+            async function insert-text; text string
+        - type: markdown
+          markdown: |-
+            `press` sends a key or combination such as `Enter`, `ArrowDown` or
+            `Control+A`. `down` holds a key until `up`. Use a `finally` block
+            to release a held modifier if later work fails. `type-text` types
+            characters. `insert-text` inserts the text directly without a
+            sequence of keydown and keyup events. Neither selects a target; focus
+            the intended control first. Use locator `press` for a key on a
+            particular element.
+        - type: example
+          id: replace-selection
+          title: Replace a selection on Linux using a page named tab
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<label>Search <input value="old query"></label>'
+            search = tab.get-by-label; 'Search'
+            await search.focus;
+            keys = tab.keyboard;
+            await keys.press; 'Control+A'
+            await keys.insert-text; 'red shoes'
+            print; (await search.input-value;)
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              red shoes
+    - id: mouse
+      title: mouse
+      blocks:
+        - type: example
+          id: mouse-members
+          title: Mouse methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function move-to; x float, y float, steps int = 1
+            async function click; x float, y float, button string = 'left', count int = 1
+            async function down; button string = 'left'
+            async function up; button string = 'left'
+            async function wheel; delta-x float, delta-y float
+        - type: markdown
+          markdown: |-
+            Coordinates are finite CSS pixel positions from the top left of
+            the main viewport. They are not offsets relative to the target.
+            `move-to` takes a positive 32-bit step count for interpolating the
+            move. `click` takes a button (`left`, `right` or `middle`) and a
+            click count. `down` and `up` use the current pointer location.
+            `wheel` sends scroll deltas; wait for the resulting change before
+            relying on the final scroll position.
+        - type: example
+          id: drag
+          title: Send a horizontal drag gesture inside a canvas
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<canvas width="320" height="160"></canvas>'
+            canvas = tab.locator; 'canvas'
+            await canvas.scroll-into-view;
+            box = await canvas.bounding-box;
+            if box != none
+                pointer = tab.mouse;
+                await pointer.move-to; box.x + 10.0, box.y + 40.0
+                await pointer.down;
+                try
+                    await pointer.move-to; box.x + 210.0, box.y + 40.0, steps = 20
+                finally
+                    await pointer.up;
+            else
+                throw playwright-error; 'Cannot find the drawing surface'
+        - type: markdown
+          markdown: |-
+            This sends the gesture; an empty canvas has no drawing behavior of
+            its own. In a drawing application, check the resulting stroke,
+            revision counter or screenshot separately. Use the `tab` and
+            `playwright-error` from [[playwright.tutorial.first-script]].
+  see-also:
+    - playwright.guide.inspection
+    - playwright.api.page
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

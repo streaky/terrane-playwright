@@ -1,0 +1,158 @@
+format: 1
+id: playwright.guide.introduction
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Set up Playwright for Terrane
+  title-style: text
+  summary: Prepare a browser, locate the driver and choose a first project.
+  tags: [playwright, setup, browsers, deployment]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Use `streaky/playwright` when you need a real browser to do something a
+        person would do: enter a name, submit a form, wait for a result or save
+        a file. You write the application or test in Terrane. A local Node.js
+        process holds the Playwright objects. There is no JavaScript test suite,
+        Node project in your application or separate listening service to run.
+
+        For a first success without an HTTP server, follow [[playwright.tutorial.first-script]].
+        For assertions and CI, use [[playwright.tutorial.browser-tests]]. To drive
+        a real Terrane site, run [[playwright.tutorial.http-workflow]].
+  sections:
+    - id: install
+      title: Prepare the driver and Chromium
+      blocks:
+        - type: markdown
+          markdown: |-
+            Use a current Terrane CLI on Linux, Node.js 20 or newer and npm.
+            Start in the `playwright` package directory, not the application
+            that consumes it. Setup needs access to the package registry and
+            browser downloads or their caches. Run it as the same user who will
+            run the browser. Install the browser's system libraries separately
+            if the host does not already provide them.
+        - type: example
+          id: setup
+          title: Prepare the default headless browser
+          language: sh
+          mode: illustrative
+          source: |-
+            ./tools/setup.sh
+            export TERRANE_PLAYWRIGHT_DRIVER="$PWD/.trn/playwright/driver.cjs"
+        - type: markdown
+          markdown: |-
+            Setup installs the locked Playwright 1.66.1 library and the adapter
+            into `.trn/playwright`. The browser is installed separately by
+            Playwright. The default download is the Chromium **headless shell**.
+            The export points at the JavaScript entry file, not the directory
+            or the browser executable. Keep this shell open for the tutorials.
+
+            Dependency resolution, `terrane check` and `launch` do not install
+            Node packages or browsers. Repeat setup after changing the adapter
+            or lockfile, or if you remove the prepared directory. Stop active
+            runs before replacing it.
+    - id: engines
+      title: Choose a different browser
+      blocks:
+        - type: example
+          id: provision
+          title: Choose the one setup command you need
+          language: sh
+          mode: illustrative
+          source: |-
+            ./tools/setup.sh firefox
+            ./tools/setup.sh webkit
+            ./tools/setup.sh --no-browser
+        - type: markdown
+          markdown: |-
+            These are alternatives, not a sequence. The last prepares just the
+            driver for a host with matching browser binaries already installed.
+            Installing Firefox does not select it for your script: set `engine`
+            to `firefox` in [[playwright.api.browser#launch-options]].
+
+            For a visible Chromium window you also need a full Chromium build
+            and a graphical session. After setup, install the full build with
+            the package's pinned CLI, then set `headless` to `false`.
+        - type: example
+          id: full-browser
+          title: Install Chromium for headed runs
+          language: sh
+          mode: illustrative
+          source: |-
+            node .trn/playwright/node_modules/playwright/cli.js install chromium
+        - type: markdown
+          markdown: |-
+            Prefer Playwright's matching browser build. If you deliberately use
+            a different binary, set `executable-path` to its absolute path and
+            test the workflows you depend on. See the upstream
+            [browser installation guide](https://playwright.dev/docs/browsers)
+            for host dependencies and supported browser builds.
+    - id: driver-path
+      title: Know which path is being resolved
+      blocks:
+        - type: table
+          id: paths
+          title: Build and runtime paths are independent
+          show-header: true
+          columns:
+            - { id: setting, title: Setting, cell: code }
+            - { id: meaning, title: What it locates, cell: text }
+          rows:
+            - setting: terrane-dependencies.streaky.playwright.path
+              meaning: The library source directory relative to the consumer's package.toml.
+            - setting: launch-options.node
+              meaning: Node executable for the child process. The default is node on PATH.
+            - setting: launch-options.driver
+              meaning: Entry file for the Node adapter. A nonempty value wins over the environment.
+            - setting: TERRANE_PLAYWRIGHT_DRIVER
+              meaning: Entry file when no driver option was set. Use an absolute path when changing directory.
+            - setting: launch-options.executable-path
+              meaning: Optional browser binary override. This is neither Node nor the adapter.
+        - type: markdown
+          markdown: |-
+            With neither driver override, the package tries
+            `.trn/playwright/driver.cjs` relative to the **running process's
+            working directory**. This is convenient from the library root but
+            generally wrong in a different application or isolated test.
+            [[playwright.tutorial.browser-tests#run|Pass the driver explicitly]]
+            rather than assuming a test inherits your shell.
+    - id: deployment
+      title: Run on another machine or in CI
+      blocks:
+        - type: markdown
+          markdown: |-
+            Run setup in the target environment or deploy the complete prepared
+            `.trn/playwright` directory, including `node_modules`. A compiled
+            Terrane executable alone is not enough. Make Node, a matching browser
+            and the browser's host dependencies available to the runtime user.
+            A build user's browser cache may not be visible to that user.
+
+            A restricted Terrane profile must allow `process`. Add `filesystem`
+            for your own Terrane file reads and writes. Serving the HTTP example
+            has additional requirements; the browser library itself does not
+            require the HTTP server package.
+        - type: admonition
+          id: trust
+          kind: warning
+          title: Treat the driver as host code
+          markdown: |-
+            Choose the driver, Node executable, browser and launch arguments from
+            trusted configuration. They run with the host user's authority.
+            Browser routes are useful for tests, not a network sandbox. Keep the
+            Chromium sandbox enabled, restrict network access outside the process
+            where necessary and keep authentication state and traces private.
+  see-also:
+    - playwright.tutorial.first-script
+    - playwright.guide.troubleshooting
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

@@ -1,0 +1,196 @@
+format: 1
+id: playwright.api.network
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Requests, responses and route controls
+  title-style: text
+  summary: Configure page and context traffic, send HTTP requests with shared cookies, choose body encoding and inspect status, repeated headers and binary data.
+  tags: [playwright, api, api-request, request-options, api-response, response-header, routing]
+  blocks:
+    - type: markdown
+      markdown: |-
+        The API client sends HTTP requests without navigating a tab or running
+        page scripts. The routing methods instead affect traffic initiated by
+        the browser. Both are available on pages and contexts. For recipes see
+        [[playwright.guide.sessions#api-login]] and [[playwright.guide.network]].
+  sections:
+    - id: shared
+      title: Common page and browser-context methods
+      blocks:
+        - type: example
+          id: shared-members
+          title: Network and lifetime operations
+          language: terrane
+          mode: illustrative
+          source: |-
+            function request api-request;
+            async function set-default-timeout; timeout-ms int
+            async function abort-route; pattern string
+            async function fulfill-route; pattern string, body string, content-type string = 'text/html', status int = 200
+            async function unroute; pattern string
+            async function close;
+        - type: markdown
+          markdown: |-
+            `request` is a synchronous handle bound to the owner. A page's
+            request client shares its context's cookie jar. Use the context
+            client directly if it must outlive an individual page. Set a
+            positive default timeout in milliseconds on the page or context
+            for Playwright calls that honor that default. For an API call with
+            its own budget, set `request-options.timeout-ms` explicitly.
+
+            `abort-route` produces a failed browser request. `fulfill-route`
+            returns a text body and the chosen status and content type, including
+            HTTP errors. `unroute` removes handlers registered for that pattern
+            on this owner. Register before the first request. Use a context
+            route for all its pages, including a popup's first request. These
+            routes do not intercept `api-request` calls. See
+            [[playwright.guide.network#patterns]] for URL globs and limitations.
+
+            `close` is idempotent. Closing a context closes its pages. Closing a
+            page created directly by `browser.new-page` ends its private context.
+            Closing a page from an explicit context leaves that context alive.
+    - id: client
+      title: api-request
+      blocks:
+        - type: example
+          id: client-members
+          title: HTTP client operations
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function get api-response; url string, options request-options|none = none
+            async function post api-response; url string, options request-options|none = none
+            async function fetch api-response; url string, method string = 'GET', options request-options|none = none
+        - type: markdown
+          markdown: |-
+            Use `get` and `post` for those verbs, or `fetch` for an explicit
+            HTTP method such as `PUT`, `PATCH` or `DELETE`. The URL comes first.
+            An absolute URL works without a base; for relative URLs set
+            `context-options.base-url`. An HTTP response, even 401, 404 or 500,
+            returns an `api-response`. A network or driver failure can throw
+            `playwright-error` instead.
+    - id: request-options
+      title: request-options
+      blocks:
+        - type: table
+          id: request-fields
+          title: Optional request settings
+          show-header: true
+          columns:
+            - { id: field, title: Field and type, cell: code }
+            - { id: default, title: Default, cell: code }
+            - { id: meaning, title: Meaning, cell: text }
+          rows:
+            - field: headers map of string, string
+              default: '{}'
+              meaning: Request-specific header names and values.
+            - field: form (map of string, string)|none
+              default: none
+              meaning: URL-encoded form fields. Supply original strings rather than percent-encoding them first.
+            - field: data string|none
+              default: none
+              meaning: Text to send as the body. Set the content type your service requires.
+            - field: json document-value|none
+              default: none
+              meaning: Send the document's JSON encoding. Adds application/json unless a Content-Type header is already present, regardless of case.
+            - field: max-redirects int|none
+              default: none
+              meaning: Omit to use Playwright's redirect policy. Zero returns the initial redirect. Valid range is 0 through 2,147,483,647.
+            - field: timeout-ms int|none
+              default: none
+              meaning: Positive 32-bit request timeout in milliseconds. Omit to use the applicable Playwright default.
+        - type: markdown
+          markdown: |-
+            Choose **at most one** of `form`, `data` and `json`. The package
+            rejects conflicting body types before sending. A Terrane `none`
+            omits the option; a document representing JSON null is a body.
+            `form` is not multipart upload. For a browser file input use
+            [[playwright.guide.files#upload]].
+    - id: response
+      title: api-response and response-header
+      blocks:
+        - type: example
+          id: response-members
+          title: Buffered HTTP response
+          language: terrane
+          mode: illustrative
+          source: |-
+            public class response-header
+                name string
+                value string
+
+            public class api-response
+                status int
+                url string
+                headers list of response-header
+                body bytes
+                body-error string|none
+
+                function ok bool;
+                function header string|none; name string
+                function header-values list of string; name string
+                function text string;
+                function json document-value;
+        - type: markdown
+          markdown: |-
+            These reads are synchronous. `ok;` is true for 200 through 299.
+            `url` is the URL of the returned response. `header` returns the
+            first case-insensitive name match or `none`. `header-values`
+            preserves repeated values in order and returns an empty list for a
+            missing header. Keep `Set-Cookie` values separate; splitting on
+            commas can split a date inside a cookie.
+
+            Check `body-error` before using the raw `body` bytes. `none` means
+            the payload was read, even when it is empty, as for a 204. A string
+            means the browser could not provide the payload. The byte buffer is
+            empty in that case, but `status`, `url` and `headers` still describe
+            the matched response. Use the string for diagnostics, not as a
+            stable error code.
+
+            `text;` and `json;` throw `playwright-error` if the body was
+            unavailable. Otherwise `text;` decodes UTF-8 and throws if invalid;
+            `json;` parses that text as a Terrane document and throws on invalid
+            JSON. Neither infers a decoder from the content type. An empty 204
+            body is not JSON. See [[playwright.guide.troubleshooting#limits]].
+        - type: example
+          id: response-check
+          title: Check a redirect without exposing the cookies in logs
+          language: terrane
+          mode: illustrative
+          source: |-
+            options = instance request-options; { max-redirects = 0 }
+            api = tab.request;
+            reply = await api.get; origin + '/start', move options
+            location = reply.header; 'Location'
+            if location != none
+                print; 'Redirect status: ', reply.status
+            values = reply.header-values; 'Set-Cookie'
+            print; 'Cookie headers: ', values.length
+        - type: markdown
+          markdown: |-
+            The example assumes a `page` named `tab`, an `origin` string for a
+            service you control, and an import of `request-options`. The same
+            response type is returned by `wait-for-response`, `goto-for-response`
+            and `click-for-response`. These browser captures can report a
+            `body-error` for a redirect or after the page has navigated away.
+            A direct API request reads its own response: it can return a
+            redirect body when `max-redirects` is zero, and a failed body read
+            fails the request. A normal `goto` instead returns optional
+            [[playwright.api.page#navigation|navigation metadata]].
+  see-also:
+    - playwright.api.browser
+    - playwright.guide.sessions
+    - playwright.guide.network
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

@@ -1,0 +1,58 @@
+namespace streaky/playwright
+
+from /core/collections import list
+from /core/documents import document-value, make-document-string as string-value
+
+private function button-options document-value; button string
+    fields = instance parameters;
+    fields.text; 'button', button
+    return fields.finish;
+
+public class mouse
+    private remote target
+
+    private function construct; remote target
+        this.remote = move remote
+
+    async function move-to; x float, y float, steps int = 1
+        if steps < 1 or steps > 2147483647
+            throw playwright-error; 'Mouse steps must be a positive 32-bit integer'
+        fields = instance parameters;
+        fields.integer; 'steps', steps
+        _ = await invoke; this.remote, 'mouse.move', (list; (decimal; x), (decimal; y), (fields.finish;))
+
+    async function click; x float, y float, button string = 'left', count int = 1
+        fields = instance parameters;
+        fields.text; 'button', button
+        fields.integer; 'clickCount', count
+        _ = await invoke; this.remote, 'mouse.click', (list; (decimal; x), (decimal; y), (fields.finish;))
+
+    async function down; button string = 'left'
+        _ = await invoke; this.remote, 'mouse.down', (list; (button-options; button))
+
+    async function up; button string = 'left'
+        _ = await invoke; this.remote, 'mouse.up', (list; (button-options; button))
+
+    async function wheel; delta-x float, delta-y float
+        _ = await invoke; this.remote, 'mouse.wheel', (list; (decimal; delta-x), (decimal; delta-y))
+
+public class keyboard
+    private remote target
+
+    private function construct; remote target
+        this.remote = move remote
+
+    async function press; key string
+        _ = await invoke; this.remote, 'keyboard.press', (list; (string-value; key))
+
+    async function down; key string
+        _ = await invoke; this.remote, 'keyboard.down', (list; (string-value; key))
+
+    async function up; key string
+        _ = await invoke; this.remote, 'keyboard.up', (list; (string-value; key))
+
+    async function type-text; text string
+        _ = await invoke; this.remote, 'keyboard.type', (list; (string-value; move text))
+
+    async function insert-text; text string
+        _ = await invoke; this.remote, 'keyboard.insertText', (list; (string-value; move text))

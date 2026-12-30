@@ -1,0 +1,16 @@
+package = "playwright-workflow"
+artifact = "executable"
+rust-toolchain = "pinned"
+executor = "threaded"
+
+[namespaces]
+playwright-workflow = "src"
+
+[terrane-dependencies.streaky.playwright]
+path = "../.."
+
+[terrane-dependencies.streaky.http-server]
+path = "../../../http-server"
+
+[profile]
+capabilities = ["build", "process", "filesystem", "networking", "threads", "clocks", "logging"]

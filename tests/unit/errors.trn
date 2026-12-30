@@ -1,0 +1,64 @@
+namespace streaky/playwright
+
+from /core/collections import list, map
+from /core/documents import make-document-string
+from /core/process/child import spawn-process
+from /core/testing import assert, assert-equal-string, fail
+
+private async function rejected-launch; options launch-options, expected string
+    try
+        _ = await launch; move options
+        fail; 'Invalid launch options started a browser'
+    catch playwright-error as problem
+        assert; (problem.message.contains; expected)
+
+async function test-launch-validation-before-process-creation;
+    options = instance launch-options; { node = './absent-node' }
+    options.engine = 'unsupported'
+    await rejected-launch; options, 'Unknown Playwright browser'
+    options.engine = 'chromium'
+    options.timeout-ms = 0
+    await rejected-launch; options, 'Timeout'
+    options.timeout-ms = 3000
+    options.event-capacity = -1
+    await rejected-launch; options, 'Event capacity'
+    options.event-capacity = 0
+    await rejected-launch; options, 'Cannot start Playwright driver'
+
+function test-request-bodies-are-mutually-exclusive;
+    fields map of string, string = map;
+    fields.set; 'name', 'Adéle & Co'
+    options = instance request-options; {
+        form = fields
+        json = (make-document-string; 'different')
+    }
+    try
+        _ = request-parameters; 'POST', options
+        fail; 'Mixed bodies would send the wrong content type'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'only one')
+    options.form = none
+    options.headers.set; 'content-TYPE', 'application/vnd.fixture+json'
+    result = request-parameters; 'POST', move options
+    headers = (result.field; 'headers').value
+    assert; (headers.field; 'Content-Type').failed
+    assert-equal-string; (headers.field; 'content-TYPE').value.scalar, 'application/vnd.fixture+json'
+
+function test-storage-state-cannot-be-a-filesystem-path;
+    options = instance context-options; { storage-state = (make-document-string; '/private/state') }
+    try
+        _ = context-parameters; move options
+        fail; 'A document string must not turn into a driver-side file read'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'not a file path')
+
+async function test-shutdown-drains-stderr-and-observes-exit-status;
+    # Emit more than a pipeful only once the parent has sent EOF. A timeout
+    # or mistaking stderr EOF for success would hide the child's actual exit.
+    script = 'cat >/dev/null && head -c 2097152 /dev/zero >&2 && exit 23'
+    child = await spawn-process; 'sh', (list; '-c', script)
+    try
+        await stop-driver; move child
+        fail; 'Shutdown ignored the nonzero exit status'
+    catch playwright-error as problem
+        assert-equal-string; problem.message, 'Playwright driver failed during shutdown (exit code 23)'

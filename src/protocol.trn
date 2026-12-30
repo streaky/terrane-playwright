@@ -1,0 +1,155 @@
+namespace streaky/playwright
+
+from /core/collections import list, map
+from /core/documents import
+    document-map-entries, document-result, document-value, make-document-bool,
+    make-document-integer, make-document-list,
+    make-document-map, make-document-string
+from /core/documents/json import decode-typed-json, default-json-options, parse-json
+from /core/encodings import utf8
+
+private function checked-document document-value; result document-result
+    if result.failed
+        throw playwright-error; 'Invalid Playwright data: ' + result.message
+    return move result.value
+
+private function number document-value; value int
+    return checked-document; (make-document-integer; (value.to-string;))
+
+private function decimal document-value; value float
+    if not value.finite
+        throw playwright-error; 'Coordinates and scales must be finite'
+    # Integral coordinates are also valid JSON, but not document decimals.
+    return checked-document; (parse-json; (value.to-string;), (default-json-options;))
+
+private function string-array document-value; values list of string
+    items list of document-value = list;
+    for value in values
+        items.append; (make-document-string; move value)
+    return checked-document; (make-document-list; move items)
+
+private function string-map document-value; values map of string, string
+    fields = instance document-map-entries;
+    for key, value in values
+        fields.append; key, (make-document-string; value)
+    return checked-document; (make-document-map; move fields)
+
+# Do not send null for an omitted Playwright option. Null has independent
+# meaning for several browser APIs (and for application JSON).
+private class parameters
+    private entries document-map-entries = instance document-map-entries;
+
+    mutable function add; key string, value document-value
+        this.entries.append; move key, move value
+
+    mutable function text; key string, value string|none
+        if value != none
+            this.add; move key, (make-document-string; value)
+
+    mutable function flag; key string, value bool
+        this.add; move key, (make-document-bool; value)
+
+    mutable function integer; key string, value int|none
+        if value != none
+            this.add; move key, (number; value)
+
+    function finish document-value;
+        return checked-document; (make-document-map; this.entries)
+
+private function check-timeout; timeout-ms int
+    if timeout-ms <= 0 or timeout-ms > 2147483647
+        throw playwright-error; 'Timeout must be a positive 32-bit millisecond count'
+
+private function with-timeout parameters; timeout-ms int|none
+    options = instance parameters;
+    if timeout-ms != none
+        check-timeout; timeout-ms
+        options.integer; 'timeout', timeout-ms
+    return move options
+
+private function timed-options document-value; timeout-ms int|none
+    options = with-timeout; timeout-ms
+    return options.finish;
+
+private class driver-reply
+    failed bool
+    payload string
+    body bytes
+
+    function document document-value;
+        return checked-document; (parse-json; this.payload, (default-json-options;))
+
+    function text string;
+        value = decode-typed-json; this.payload, string, (default-json-options;), false
+        if value.failed
+            throw playwright-error; 'Expected a string from Playwright'
+        return move value.value
+
+    function optional-text string|none;
+        if this.payload == 'null'
+            return none
+        return this.text;
+
+    function strings list of string;
+        empty list of string = list;
+        value = decode-typed-json; this.payload, empty, (default-json-options;), false
+        if value.failed
+            throw playwright-error; 'Expected a string list from Playwright'
+        return move value.value
+
+    function integer int;
+        value = decode-typed-json; this.payload, int, (default-json-options;), false
+        if value.failed
+            throw playwright-error; 'Expected an integer from Playwright'
+        return value.value
+
+    function flag bool;
+        if this.payload != 'true' and this.payload != 'false'
+            throw playwright-error; 'Expected a boolean from Playwright'
+        return this.payload == 'true'
+
+private trait remote-owner
+    private remote target
+
+private class target
+    session shared ref driver-session
+    id int
+    steps list of document-value
+
+    function construct; session shared ref driver-session, id int
+        this.session = move session
+        this.id = id
+
+    # Store a recipe, not a DOM element or a persistent remote locator. Every
+    # action resolves it against the current document with Playwright's waits.
+    function refine target; method string, args (list of document-value)|none = none
+        parts = list; (make-document-string; method)
+        if args != none
+            for item in args
+                parts.append; move item
+        next = instance target; this.session, this.id
+        next.steps = this.steps
+        next.steps.append; (checked-document; (make-document-list; move parts))
+        return move next
+
+private function encode-command bytes; destination ref target, method string, args (list of document-value)|none
+    request = instance parameters;
+    request.integer; 'id', destination.id
+    request.text; 'method', method
+    if destination.steps.length != 0
+        request.add; 'steps', (checked-document; (make-document-list; destination.steps))
+    if args != none
+        request.add; 'args', (checked-document; (make-document-list; move args))
+    data = request.finish;
+    frame = (data.encoded + "\n").encode; utf8
+    if frame.length > 16777216
+        throw playwright-error; 'Playwright command exceeds 16 MiB'
+    return move frame
+
+private async function invoke driver-reply; destination target, method string, args (list of document-value)|none = none
+    command = encode-command; destination, method, move args
+    session = destination.session
+    result = await session.send; move command
+    if result.failed
+        throw playwright-error; method + ': ' + result.payload
+    return move result

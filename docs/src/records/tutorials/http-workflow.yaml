@@ -1,0 +1,142 @@
+format: 1
+id: playwright.tutorial.http-workflow
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Exercise a Terrane HTTP application
+  title-style: text
+  summary: Run the included loopback site, verify a rejection, submit a form through the browser and inspect a screenshot.
+  tags: [playwright, tutorial, http-server, forms, screenshots]
+  blocks:
+    - type: markdown
+      markdown: |-
+        `examples/workflow` puts the server and the browser client in one
+        Terrane executable. It checks two separate things: the server rejects
+        an invalid request even without browser validation, and the visible
+        form correctly round-trips a name containing spaces and an ampersand.
+        The network traffic goes to a real local server, not a fulfilled route.
+  sections:
+    - id: run
+      title: Run the example as shipped
+      blocks:
+        - type: markdown
+          markdown: |-
+            Put the `http-server` and `playwright` checkouts beside each other.
+            The example manifest resolves both relative to `examples/workflow`.
+            Only this example needs `streaky/http-server`. Starting in the
+            `playwright` directory after [[playwright.guide.introduction#install]],
+            run the following commands.
+        - type: example
+          id: run-site
+          title: Save the rendered preview
+          language: sh
+          mode: illustrative
+          source: |-
+            export TERRANE_PLAYWRIGHT_DRIVER="$PWD/.trn/playwright/driver.cjs"
+            terrane run examples/workflow -- "$PWD/.trn/preview.png"
+        - type: markdown
+          markdown: |-
+            The output starts with `River & Rail:` and a loopback URL. The port
+            changes each time. Open `.trn/preview.png` and look for the heading
+            **River & Rail** under **Project preview**. The example shuts down
+            the site before returning, so the printed URL is evidence of the
+            navigation, not a persistent development server. Omit the argument
+            and the `--` separator to run without writing a screenshot.
+    - id: listener
+      title: Start the site without guessing when it is ready
+      blocks:
+        - type: markdown
+          markdown: |-
+            In `examples/workflow/src/site.trn`, `serve-site` registers `GET /new`
+            and `GET /preview`. The former serves a labelled form. The latter
+            returns 422 for a missing or blank project name and escapes text
+            before putting it in the heading. In `src/main.trn`, bind a listener
+            **before** starting the browser and pass that same listener to the
+            server. Port zero asks the OS for an available port.
+        - type: example
+          id: select-lifetime
+          title: Server lifetime in the example entry point
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function main;
+                listener = await listen-tcp; '127.0.0.1:0'
+                origin = 'http://' + listener.local-address
+                select
+                    case await serve-site; move listener
+                        throw playwright-error; 'The fixture stopped before the browser finished'
+                    case await check-site; origin
+                        return
+        - type: markdown
+          markdown: |-
+            Both operations can make progress. If the browser check finishes,
+            `select` cancels and drains the server. An early server return is a
+            failure. `check-site` creates an explicit context and page, calls the
+            workflow and closes the browser in `finally`. This avoids arbitrary
+            startup sleeps and a race between finding and binding a free port.
+    - id: workflow
+      title: Check the HTTP contract and the visible result
+      blocks:
+        - type: example
+          id: client
+          title: The browser portion, without optional capture
+          language: terrane
+          mode: illustrative
+          source: |-
+            private async function workflow; tab page, origin string
+                request = tab.request;
+                rejected = await request.get; origin + '/preview'
+                if rejected.status != 422
+                    throw playwright-error; 'The site accepted a missing project name'
+                _ = await tab.goto; origin + '/new'
+                name = tab.get-by-label; 'Project name'
+                await name.fill; 'River & Rail'
+                create = tab.get-by-role; 'button', 'Preview project'
+                await create.click;
+                await tab.wait-for-url; '**/preview?project=River+%26+Rail'
+                heading = tab.get-by-role; 'heading', 'River & Rail', true
+                await heading.wait-for;
+                print; (await heading.inner-text;), ': ', (await tab.url;)
+        - type: markdown
+          markdown: |-
+            1. `request.get` goes straight to the server. The client's required
+               field cannot conceal a missing server-side validation check.
+            2. The browser visits the form and submits it using the label and
+               button name. A selector based only on element position could
+               continue to pass after the accessible label was lost.
+            3. The URL check verifies form encoding: spaces became `+` and the
+               literal ampersand became `%26`, not a second query parameter.
+            4. The exact accessible heading verifies decoding and rendering. A
+               URL alone would not catch an error page at the correct address.
+    - id: adapt
+      title: Adapt this pattern to your application
+      blocks:
+        - type: markdown
+          markdown: |-
+            For a service already running elsewhere, keep the client and replace
+            the listener and `select` with a call to `check-site` using your
+            configured origin. Choose a disposable environment and dedicated
+            account before performing writes. For a page that updates in place,
+            replace the URL assertion with a visible result and, if needed,
+            [[playwright.guide.network#trigger|a response captured during the click]].
+
+            To keep server startup in the same process, use the shipped example's
+            `package.toml` as the starting point. Its extra capabilities belong
+            to serving requests, running the threaded executor and writing the
+            optional screenshot. The reusable client does not import the server.
+  see-also:
+    - playwright.guide.sessions
+    - playwright.guide.network
+    - playwright.guide.files
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

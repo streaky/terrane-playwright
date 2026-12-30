@@ -1,0 +1,185 @@
+format: 1
+id: playwright.guide.locators
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Find the right control and wait for the result
+  title-style: text
+  summary: Scope repeated controls, work across re-renders and frames, fill forms and choose a readiness check that tests the intended result.
+  tags: [playwright, locators, forms, waiting, frames]
+  blocks:
+    - type: markdown
+      markdown: |-
+        A locator is a reusable query, not a snapshot of an element. Construct
+        it synchronously, then await each action or read. If the page replaces
+        a row, the next action searches the current DOM. If the page closes,
+        the locator cannot be reused with another page.
+
+        The snippets here fit inside the `try` block of
+        [[playwright.tutorial.first-script#address-form]] after creating `tab`.
+        Each starts with its own HTML; use one at a time.
+  sections:
+    - id: choice
+      title: Choose a selector that expresses the intent
+      blocks:
+        - type: table
+          id: selector-choices
+          title: What should make this test fail?
+          show-header: true
+          columns:
+            - { id: need, title: Intent, cell: text }
+            - { id: method, title: Start with, cell: code }
+            - { id: reason, title: What the test depends on, cell: text }
+          rows:
+            - need: A user can find a named action
+              method: get-by-role
+              reason: Accessible role and name, including names supplied by a label or ARIA.
+            - need: Fill a labelled form field
+              method: get-by-label
+              reason: The relationship between the control and its label.
+            - need: A specific message is shown
+              method: get-by-text
+              reason: The text after whitespace normalization.
+            - need: Target a stable component across translations
+              method: get-by-test-id
+              reason: A deliberate data-testid contract, not the translation.
+            - need: Inspect structure or an unlabelled element
+              method: locator
+              reason: A selector such as a CSS attribute or element selector.
+        - type: markdown
+          markdown: |-
+            A string search usually matches a case-insensitive substring. Use
+            `exact = true` for an entire case-sensitive name or text; whitespace
+            is still normalized. For a varying number, use `get-by-role-matching`
+            or `get-by-text-matching` with a pattern and optional flags. Ordinary
+            string searches treat regular expression punctuation literally.
+    - id: scope
+      title: There are two Save buttons
+      blocks:
+        - type: example
+          id: row-action
+          title: Select the row first and reuse it after replacement
+          language: terrane
+          mode: illustrative
+          source: |-
+            html = >>
+                <ul>
+                  <li>North <button>Save</button></li>
+                  <li>South <button onclick="this.parentElement.outerHTML = '<li>South <span>Saved</span></li>'">Save</button></li>
+                </ul>
+            await tab.set-content; move html
+            rows = tab.get-by-role; 'listitem'
+            south = rows.filter; has-text = 'South'
+            save = south.get-by-role; 'button', 'Save', exact = true
+            await save.click;
+            message = south.get-by-text; 'Saved', exact = true
+            await message.wait-for;
+            print; (await south.inner-text;)
+        - type: markdown
+          markdown: |-
+            A page-wide Save locator matches both buttons. Single-target
+            actions are strict: Playwright rejects that ambiguity rather than
+            choosing one. `filter` keeps rows matching the text, then the role
+            query searches inside that row. The confirmation must belong to
+            **South**, not just appear somewhere on the page.
+
+            When a descendant search is intended, make the descendant a distinct
+            element. If the confirmation is the row itself, filter the rows by
+            the new text instead. Use `first`, `last` or zero-based `nth` only
+            when ordering is part of the behavior being checked. For diagnostics,
+            `count` and `all-inner-texts` show the current matches without
+            requiring exactly one.
+    - id: forms
+      title: Enter text, select a value and check a box
+      blocks:
+        - type: example
+          id: controls
+          title: Read the actual form values
+          language: terrane
+          mode: illustrative
+          source: |-
+            html = >>
+                <label>Alias <input value="draft"></label>
+                <label>Region <select><option value="eu">Europe</option><option value="au">Australia</option></select></label>
+                <label><input type="checkbox">Send a receipt</label>
+            await tab.set-content; move html
+            alias-field = tab.get-by-label; 'Alias'
+            await alias-field.fill; 'parcel'
+            await alias-field.press; 'End'
+            await alias-field.press-sequentially; '-2'
+            region = tab.get-by-label; 'Region'
+            chosen = await region.select-option; 'au'
+            receipt = tab.get-by-label; 'Send a receipt'
+            await receipt.check;
+            print; (await alias-field.input-value;), ' / ', chosen[0], ' / ', (await receipt.is-checked;)
+        - type: markdown
+          markdown: |-
+            Use `fill` to replace a control's entire value, including clearing
+            it with an empty string. `press` sends a key or shortcut. Use
+            `press-sequentially` when the interface reacts to individual keys.
+            Read a form field with `input-value`, not `inner-text`.
+
+            A native select returns the selected values, not the label the user
+            sees. For a multi-select, pass a `list of string` to `select-options`.
+            For a custom menu made of buttons, open it and click an option by
+            role instead. `check` and `uncheck` express the desired final state;
+            a blind click would toggle an already correct checkbox.
+    - id: frames
+      title: Switch the search into an iframe
+      blocks:
+        - type: example
+          id: frame-content
+          title: Distinguish the embedded action from the outer action
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<button>Pay</button><iframe title="Checkout" srcdoc="<button>Pay</button>"></iframe>'
+            checkout = tab.frame-locator; 'iframe[title="Checkout"]'
+            embedded = checkout.get-by-role; 'button', 'Pay'
+            await embedded.wait-for;
+            print; (await embedded.inner-text;)
+        - type: markdown
+          markdown: |-
+            A page locator does not cross into an iframe. A `frame-locator`
+            changes the search root; it is not another page or context. Chain
+            another `frame-locator` for a nested frame. For a separate window
+            opened by a click, use [[playwright.guide.files#popup]] instead.
+    - id: readiness
+      title: Wait for an outcome, not elapsed time
+      blocks:
+        - type: markdown
+          markdown: |-
+            - `click` checks actionability, including whether the intended
+              target can receive the click. It does not prove a save succeeded.
+              Wait for a confirmation with the expected text or accessible name.
+            - Use `wait-for; 'visible'` for the result, `wait-for; 'hidden'` for
+              a spinner that may be removed, or `wait-for; 'detached'` when DOM
+              removal itself matters. A spinner can be absent **before** the
+              work starts; pair its disappearance with a positive result.
+            - `is-visible` is an immediate observation. `count` and list reads
+              describe what exists now. A Terrane assertion on a returned value
+              does not retry the read.
+            - For a location change, use `wait-for-url`. For an HTTP response
+              that could arrive during a click, use [[playwright.guide.network#trigger]].
+              For a nonvisual application signal, see [[playwright.guide.inspection#ready]].
+
+            When a timeout occurs, inspect which part of the query matched. A
+            larger timeout cannot fix two matching controls or a missing label.
+            `force = true` bypasses some actionability checks and can conceal a
+            real overlay; it is not a solution to ambiguous selection.
+  see-also:
+    - playwright.api.locator
+    - playwright.api.input
+    - playwright.guide.troubleshooting
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

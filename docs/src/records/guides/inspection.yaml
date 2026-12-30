@@ -1,0 +1,196 @@
+format: 1
+id: playwright.guide.inspection
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Inspect a page and drive custom controls
+  title-style: text
+  summary: Use ordinary reads first, pass data safely to page JavaScript, wait on a specific condition and operate keyboard or pointer-driven widgets.
+  tags: [playwright, evaluate, documents, keyboard, mouse]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Start with `title`, `inner-text`, `input-value` or `get-attribute`.
+        They make a script easier to read and need no JavaScript. Use
+        `evaluate` for browser-only observations such as a computed style,
+        canvas dimensions or a set of DOM properties read together. The
+        Terrane program still owns the decisions and assertions.
+
+        The examples below assume the `tab` and `playwright-error` from
+        [[playwright.tutorial.first-script]]. Each section works with a fresh
+        page unless stated otherwise.
+  sections:
+    - id: ready
+      title: Wait for application readiness
+      blocks:
+        - type: markdown
+          markdown: |-
+            The browser's load event need not coincide with application
+            readiness. Prefer waiting for the resulting control when possible.
+            If the application publishes a nonvisual signal, poll a side-effect
+            free condition. Do not start work inside the condition: Playwright
+            may evaluate it many times.
+        - type: example
+          id: canvas
+          title: Wait until a drawing surface has been sized
+          language: terrane
+          mode: illustrative
+          source: |-
+            html = >>
+                <canvas width="0" height="0"></canvas>
+                <script>
+                  requestAnimationFrame(() => {
+                    const canvas = document.querySelector('canvas');
+                    canvas.width = 800;
+                    canvas.height = 450;
+                  });
+                </script>
+            await tab.set-content; move html
+            await tab.wait-for-function; 'document.querySelector("canvas")?.width === 800', 3000
+            dimensions = await tab.evaluate; 'Array.from(document.querySelectorAll("canvas"), c => [c.width, c.height])'
+            print; dimensions.encoded
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              [[800,450]]
+        - type: markdown
+          markdown: |-
+            Here the width is the readiness contract; it does not by itself
+            prove that the painting has finished. For visual comparisons, use a
+            signal from the renderer after it has produced the frame you want.
+    - id: argument
+      title: Keep data separate from JavaScript source
+      blocks:
+        - type: markdown
+          markdown: |-
+            With no argument, page `evaluate` takes a JavaScript expression.
+            With an argument, pass function source and a `document-value`.
+            Import `make-document-string` from `/core/documents` for this
+            example. The value may contain quotes or newlines without becoming
+            part of the program. The browser does not capture Terrane locals.
+        - type: example
+          id: document-argument
+          title: Pass one value and read a structured result
+          language: terrane
+          mode: illustrative
+          source: |-
+            name = make-document-string; 'Rail "North"'
+            info = await tab.evaluate; 's => ({label: s.toUpperCase(), characters: s.length})', move name
+            display-name = info.field; 'label'
+            if display-name.failed
+                throw playwright-error; display-name.message
+            print; display-name.value.scalar
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              RAIL "NORTH"
+        - type: markdown
+          markdown: |-
+            For several arguments, pass one document object or list and unpack
+            it in the function. `scalar` reads a scalar value; `encoded` gives
+            the JSON representation, including quotes for strings. Check a field
+            or item lookup before using its value. Send exact large identifiers
+            as strings rather than relying on JavaScript number precision.
+    - id: elements
+      title: Read one element or a collection
+      blocks:
+        - type: example
+          id: element-list
+          title: Extract attributes in one page operation
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<ul><li data-stock="2">Pen</li><li data-stock="4">Pad</li></ul>'
+            rows = tab.get-by-role; 'listitem'
+            first = rows.first;
+            await first.wait-for;
+            stock = await first.evaluate; 'el => Number(el.dataset.stock)'
+            all = await rows.evaluate-all; 'els => els.map(el => Number(el.dataset.stock))'
+            print; stock.scalar, ' / ', all.encoded
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              2 / [2,4]
+        - type: markdown
+          markdown: |-
+            Locator `evaluate` takes a function whose first parameter is the
+            matching element. `evaluate-all` supplies an array of current matches,
+            possibly empty. An optional document is the second parameter in both
+            cases. Wait for your own completeness signal if more rows might load.
+
+            Return JSON data, not a DOM node or a function. Promises are awaited;
+            a rejected promise or a top-level `undefined` is an error. A function
+            used only for a side effect should explicitly return a JSON value,
+            such as `true`. An unresolved evaluation needs a command deadline;
+            see [[playwright.guide.troubleshooting#deadlines]].
+
+            Page and locator evaluations replace unpaired UTF-16 surrogates
+            in string values with U+FFFD. If a property name contains one,
+            evaluation raises `playwright-error` rather than silently renaming
+            the property. To inspect such keys as values, return an array of
+            entries with `Object.entries` instead of the object.
+    - id: devices
+      title: Use keyboard focus and page coordinates
+      blocks:
+        - type: example
+          id: pointer
+          title: Focus a field by clicking inside its bounds
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<label>Note <input></label>'
+            note = tab.get-by-label; 'Note'
+            await note.wait-for;
+            await note.scroll-into-view;
+            box = await note.bounding-box;
+            if box != none
+                pointer = tab.mouse;
+                await pointer.click; box.x + box.width / 2.0, box.y + box.height / 2.0
+            else
+                throw playwright-error; 'The note field has no visible box'
+            keys = tab.keyboard;
+            await keys.insert-text; 'Café'
+            await keys.press; 'End'
+            await keys.type-text; '!'
+            print; (await note.input-value;)
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              Café!
+        - type: markdown
+          markdown: |-
+            For a normal field, `fill` would be simpler. Use direct input for
+            a canvas, drag handle or keyboard interaction where focus and
+            coordinates are part of the behavior. `bounding-box` can return
+            `none`. Coordinates are viewport CSS pixels, not image pixels; a
+            device scale factor of two is not a reason to double the mouse
+            coordinates. Read the box again after scrolling or layout changes.
+
+            To drag, move to the start, press `down`, `move-to` the destination
+            with more than one step, and release with `up` in `finally` while
+            the page remains usable. With keyboard modifiers, likewise pair
+            each `down` with an `up`. See [[playwright.api.input]].
+  see-also:
+    - playwright.api.page
+    - playwright.api.locator
+    - playwright.guide.files
+provenance:
+  specification: []
+  conformance: []
+  compiler: null
