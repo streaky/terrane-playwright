@@ -80,6 +80,16 @@ documentation:
             `wait-for` observes the rendered price independently. For an action
             that can produce multiple responses, make the pattern specific:
             the waiter returns the first match, not necessarily a successful one.
+
+            For a form that redirects, match the submission URL to check the
+            original status and `Location` header. Match the destination instead
+            if you need the final HTML. The browser does not expose a redirect
+            body and may discard other bodies when the page navigates away.
+            The [[playwright.api.network#response|response]] still gives you
+            the metadata. Check `reply.body-error` before using its bytes:
+            `none` means the body was read, even if empty. Do not repeat a
+            submission just to obtain its body. Check the resulting page or
+            server state instead.
     - id: patterns
       title: Match the complete URL
       blocks:

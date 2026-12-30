@@ -133,6 +133,7 @@ documentation:
                 url string
                 headers list of response-header
                 body bytes
+                body-error string|none
 
                 function ok bool;
                 function header string|none; name string
@@ -148,11 +149,18 @@ documentation:
             missing header. Keep `Set-Cookie` values separate; splitting on
             commas can split a date inside a cookie.
 
-            `body` is the buffered byte payload. `text;` decodes UTF-8 and
-            throws if invalid. `json;` parses that text as a Terrane document
-            and throws on invalid JSON. Neither infers a decoder from the
-            content type. An empty 204 body is not JSON. Use the raw bytes for
-            an image or archive. See [[playwright.guide.troubleshooting#limits]].
+            Check `body-error` before using the raw `body` bytes. `none` means
+            the payload was read, even when it is empty, as for a 204. A string
+            means the browser could not provide the payload. The byte buffer is
+            empty in that case, but `status`, `url` and `headers` still describe
+            the matched response. Use the string for diagnostics, not as a
+            stable error code.
+
+            `text;` and `json;` throw `playwright-error` if the body was
+            unavailable. Otherwise `text;` decodes UTF-8 and throws if invalid;
+            `json;` parses that text as a Terrane document and throws on invalid
+            JSON. Neither infers a decoder from the content type. An empty 204
+            body is not JSON. See [[playwright.guide.troubleshooting#limits]].
         - type: example
           id: response-check
           title: Check a redirect without exposing the cookies in logs
@@ -172,7 +180,11 @@ documentation:
             The example assumes a `page` named `tab`, an `origin` string for a
             service you control, and an import of `request-options`. The same
             response type is returned by `wait-for-response`, `goto-for-response`
-            and `click-for-response`. A normal `goto` instead returns optional
+            and `click-for-response`. These browser captures can report a
+            `body-error` for a redirect or after the page has navigated away.
+            A direct API request reads its own response: it can return a
+            redirect body when `max-redirects` is zero, and a failed body read
+            fails the request. A normal `goto` instead returns optional
             [[playwright.api.page#navigation|navigation metadata]].
   see-also:
     - playwright.api.browser

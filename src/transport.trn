@@ -5,7 +5,7 @@ from /core/encodings import utf8
 from /core/errors import throwable, decode-error, index-error
 from /core/process import environment
 from /core/process/child import
-    child-input-stream, child-output-stream, child-process, process-error, spawn-process
+    child-input-stream, child-output-stream, child-process, process-error, process-observation, spawn-process
 
 public class playwright-error implements throwable
     message string
@@ -108,21 +108,51 @@ private async function exchange driver-reply; child ref child-process, command b
     catch process-error, decode-error, index-error as problem
         throw playwright-error; 'Playwright driver I/O: ' + problem.message
 
-private async function stop-driver; child ref child-process
-    try
-        await child.close-input;
-        status = await child.wait; 5000
+# Closing contexts can produce more DEBUG output than the pipe holds. EOF
+# only closes stderr, so this branch must still observe the actual exit.
+private async function drain-shutdown process-observation; child ref child-process, limit-ms int
+    reader = child.errors;
+    while true
+        chunk = await reader.read; 65536
+        if chunk.end
+            break
+    return await child.wait; limit-ms
+
+private async function shutdown process-observation throws process-error; child child-process
+    await child.close-input;
+    # The first wait keeps the original deadline even if stderr closes
+    # early, or a descendant retains the pipe after the driver exits.
+    limit-ms = 5000
+    select
+        case exited = await child.wait; limit-ms
+            status = move exited
+        case drained = await drain-shutdown; child, limit-ms
+            status = move drained
+    if status.timed-out
+        child.terminate;
+        _ = await child.wait; 3000
+    return move status
+
+private async function stop-driver; child child-process
+    # This can run in a cancelled command's finally. Give the shutdown race
+    # its own cancellation context, and join it before releasing the session.
+    group = task-group; process-observation
+    group.spawn; (shutdown; move child)
+    outcomes = await group.drain;
+    result = outcomes[0]
+    problem = result.error
+    if problem != none
+        throw playwright-error; 'Cannot stop Playwright driver: ' + problem.message
+    status = result.value
+    if status != none
         if status.timed-out
-            child.terminate;
-            _ = await child.wait; 3000
             throw playwright-error; 'Playwright driver did not shut down in time'
         code = status.exit-code
         if code != none
             if code == 0
                 return
-        throw playwright-error; 'Playwright driver failed during shutdown'
-    catch process-error as problem
-        throw playwright-error; 'Cannot stop Playwright driver: ' + problem.message
+            throw playwright-error; 'Playwright driver failed during shutdown (exit code ' + code + ')'
+    throw playwright-error; 'Playwright driver failed during shutdown'
 
 # Handles share one process and at most one command owns both pipes. Only a
 # completely read reply restores the lease: cancellation or a broken frame
@@ -165,7 +195,7 @@ private class driver-session
             else
                 this.busy = false
                 try
-                    await stop-driver; child
+                    await stop-driver; move child
                 catch playwright-error
                     # Preserve the original failure. Releasing the child
                     # owner requests termination if it is still running.
@@ -175,7 +205,7 @@ private class driver-session
             return
         child = this.acquire;
         try
-            await stop-driver; child
+            await stop-driver; move child
         finally
             this.busy = false
 

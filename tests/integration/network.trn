@@ -4,7 +4,7 @@ from /core/collections import map
 from /core/encodings import utf8
 from /core/networking import listen-tcp, tcp-listener
 from /core/testing import assert, deny, assert-equal-int, assert-equal-string, fail
-from /streaky/playwright import launch, context-options, request-options, playwright-error, page
+from /streaky/playwright import api-response, launch, context-options, request-options, playwright-error, page
 
 private async function routes; tab page
     html = >>
@@ -112,6 +112,12 @@ async function test-event-overflow-and-drain;
     driver = await launch; move options
     try
         tab = await driver.new-page;
+        _ = await tab.evaluate; 'console.log("ok"); console.log("\ud800|\udfff|\ud800\udf48"); true'
+        messages = await tab.events;
+        assert-equal-int; messages.dropped, 0
+        assert-equal-int; messages.events.length, 2
+        assert-equal-string; messages.events[0].text, 'ok'
+        assert-equal-string; messages.events[1].text, "\u{fffd}|\u{fffd}|\u{10348}"
         _ = await tab.evaluate; 'for (let i=0; i<5; ++i) console.log(i); true'
         batch = await tab.events;
         assert-equal-int; batch.events.length, 2
@@ -123,24 +129,122 @@ async function test-event-overflow-and-drain;
     finally
         await driver.close;
 
-# One loopback HTTP request, with the page served via route fulfillment. This
-# makes the cookie jar and encoded request observable outside of Playwright.
-private async function accept-form string; listener tcp-listener
+# The API client stops at /session. A browser follows the same redirect,
+# so the loopback server must also handle the subsequent GET.
+private async function serve-request string; listener ref tcp-listener
     accepted = await listener.accept;
     if accepted.failed
         fail; accepted.message
     stream = move accepted.value
     request = ''
-    while not (request.contains; "\r\n\r\n") or not (request.contains.end; 'project=Red+%26+Blue')
+    while not (request.contains; "\r\n\r\n") or ((request.contains.start; 'POST /session ') and not (request.contains.end; 'project=Red+%26+Blue'))
         chunk = await stream.read-async; 8192
         if chunk.failed or chunk.end or request.bytes.length > 32768
             fail; 'Incomplete form request'
         request = request + (chunk.data.decode; utf8)
-    reply = b'HTTP/1.1 303 See Other\r\nLocation: /next\r\nSet-Cookie: first=one; Path=/\r\nSet-Cookie: second=two; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved'
+    if (request.contains.start; 'POST /session ') or (request.contains.start; 'GET /start ')
+        reply = b'HTTP/1.1 303 See Other\r\nLocation: /next\r\nSet-Cookie: first=one; Path=/\r\nSet-Cookie: second=two; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved'
+    else if request.contains.start; 'GET /next '
+        reply = b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Next</title>'
+    else
+        reply = b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
     sent = await stream.write-all-async; move reply
     deny; sent.failed
     stream.close;
     return move request
+
+private async function accept-form string; listener tcp-listener
+    return await serve-request; listener
+
+private async function serve-redirects; listener tcp-listener
+    while true
+        _ = await serve-request; listener
+
+private function check-redirect; reply ref api-response, url string
+    assert-equal-int; reply.status, 303
+    assert-equal-string; reply.url, url
+    assert-equal-string; (reply.header-values; 'location')[0], '/next'
+    assert; reply.body-error != none
+    try
+        _ = reply.text;
+        fail; 'Missing body decoded as empty text'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'body is unavailable')
+    try
+        _ = reply.json;
+        fail; 'Missing body decoded as JSON'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'body is unavailable')
+
+private async function capture-redirects; tab page, origin string
+    form = >>
+        <form method="post" action="/session">
+          <input name="project" value="Red &amp; Blue"><button>Save</button>
+        </form>
+    await tab.fulfill-route; origin + '/view', move form
+    _ = await tab.goto; origin + '/view'
+    save = tab.get-by-role; 'button', 'Save'
+    posted = await save.click-for-response; '**/session'
+    check-redirect; posted, origin + '/session'
+    await tab.wait-for-url; origin + '/next'
+    assert-equal-string; (await tab.title;), 'Next'
+
+    navigated = await tab.goto-for-response; origin + '/start', '**/start'
+    check-redirect; navigated, origin + '/start'
+    assert-equal-string; (await tab.url;), origin + '/next'
+
+    # Repeated page traffic lets a future-only waiter observe the next request
+    # without relying on a particular delay between driver commands.
+    _ = await tab.evaluate; 'window.refresh = setInterval(() => fetch("/start"), 100); true'
+    observed = await tab.wait-for-response; '**/start'
+    _ = await tab.evaluate; 'clearInterval(window.refresh); true'
+    check-redirect; observed, origin + '/start'
+
+private async function capture-bodies; tab page, origin string
+    await tab.fulfill-route; '**/empty', '', 'text/plain', 204
+    await tab.set-content; '<button onclick="fetch(`/empty`)">Clear</button>'
+    clear = tab.get-by-text; 'Clear'
+    empty = await clear.click-for-response; '**/empty'
+    assert-equal-int; empty.status, 204
+    assert; empty.body-error == none
+    assert-equal-string; (empty.text;), ''
+
+    await tab.fulfill-route; '**/receipt', '<title>Receipt</title>'
+    await tab.set-content; '<form method="post" action="/receipt"><button>Send</button></form>'
+    send = tab.get-by-text; 'Send'
+    receipt = await send.click-for-response; '**/receipt'
+    assert-equal-int; receipt.status, 200
+    assert-equal-string; (receipt.text;), '<title>Receipt</title>'
+
+    # Whether the browser still has the fetch body after navigation is
+    # engine-dependent. The matched response must survive either way.
+    await tab.fulfill-route; '**/api', 'saved', 'text/plain'
+    await tab.set-content; '<button onclick="fetch(`/api`).then(() => location.href = `/next`)">Leave</button>'
+    leave = tab.get-by-text; 'Leave'
+    saved = await leave.click-for-response; '**/api'
+    await tab.wait-for-url; origin + '/next'
+    assert-equal-int; saved.status, 200
+    assert-equal-string; saved.url, origin + '/api'
+    if saved.body-error == none
+        assert-equal-string; (saved.text;), 'saved'
+
+private async function capture-workflow; tab page, origin string
+    await capture-redirects; tab, origin
+    await capture-bodies; tab, origin
+
+async function test-browser-captures-preserve-metadata-and-distinguish-empty-bodies;
+    driver = await launch; (settings;)
+    try
+        listener = await listen-tcp; '127.0.0.1:0'
+        origin = 'http://' + listener.local-address
+        tab = await driver.new-page;
+        select
+            case await serve-redirects; move listener
+                fail; 'Redirect server stopped prematurely'
+            case await capture-workflow; tab, origin
+                assert-equal-string; (await tab.title;), 'Next'
+    finally
+        await driver.close;
 
 private async function submit; listener tcp-listener, tab page, origin string
     api = tab.request;
@@ -166,6 +270,7 @@ private async function submit; listener tcp-listener, tab page, origin string
     else
         fail; 'The server did not receive the browser form'
     assert-equal-int; reply.status, 303
+    assert; reply.body-error == none
     assert-equal-string; (reply.text;), 'moved'
     cookies = reply.header-values; 'SET-COOKIE'
     assert-equal-int; cookies.length, 2

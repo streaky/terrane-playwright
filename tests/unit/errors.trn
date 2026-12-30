@@ -1,7 +1,8 @@
 namespace streaky/playwright
 
-from /core/collections import map
+from /core/collections import list, map
 from /core/documents import make-document-string
+from /core/process/child import spawn-process
 from /core/testing import assert, assert-equal-string, fail
 
 private async function rejected-launch; options launch-options, expected string
@@ -50,3 +51,14 @@ function test-storage-state-cannot-be-a-filesystem-path;
         fail; 'A document string must not turn into a driver-side file read'
     catch playwright-error as problem
         assert; (problem.message.contains; 'not a file path')
+
+async function test-shutdown-drains-stderr-and-observes-exit-status;
+    # Emit more than a pipeful only once the parent has sent EOF. A timeout
+    # or mistaking stderr EOF for success would hide the child's actual exit.
+    script = 'cat >/dev/null && head -c 2097152 /dev/zero >&2 && exit 23'
+    child = await spawn-process; 'sh', (list; '-c', script)
+    try
+        await stop-driver; move child
+        fail; 'Shutdown ignored the nonzero exit status'
+    catch playwright-error as problem
+        assert-equal-string; problem.message, 'Playwright driver failed during shutdown (exit code 23)'

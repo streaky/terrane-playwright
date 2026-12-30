@@ -34,6 +34,21 @@ async function test-missing-executable-reports-browser-launch-error;
         assert; (problem.message.contains; 'launch:')
         assert; (problem.message.contains; 'not-an-installed-browser')
 
+private async function check-framing; tab page
+    await tab.set-content; '<title>After fill</title><input>'
+    field = tab.locator; 'input'
+    value = "left\u{2028}middle\u{2029}right"
+    await field.fill; value
+    assert-equal-string; (await field.input-value;), value
+    assert-equal-string; (await tab.title;), 'After fill'
+    assert; ((await tab.content;).contains; '<input>')
+    missing = tab.locator; '#absent'
+    try
+        await missing.click; timeout-ms = 200
+        fail; 'A previous reply made a missing button click succeed'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'Timeout')
+
 private async function form-actions; tab page
     markup = >>
         <label>Project <input placeholder="Title"></label>
@@ -121,6 +136,7 @@ async function test-form-locators-waits-frames-and-recovery;
     driver = await launch; (settings;)
     try
         tab = await driver.new-page;
+        await check-framing; tab
         await form-actions; tab
         await recovery; tab
         await tab.close;

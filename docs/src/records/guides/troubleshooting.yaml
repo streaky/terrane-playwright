@@ -129,6 +129,11 @@ documentation:
             pages, contexts, clients, input devices and locators for a retired
             session and create them from a new `launch`. Closing an already
             closed browser is safe.
+
+            The driver can emit substantial diagnostics with `DEBUG=pw:*`.
+            The library drains its diagnostic pipe during commands and browser
+            shutdown, not continuously while idle. For long unattended sessions,
+            enable only the debug channels you need.
         - type: admonition
           id: duplicates
           kind: warning
@@ -182,7 +187,8 @@ documentation:
             A successful binary transfer does not guarantee that `reply.json;`
             can parse it. That operation also uses Terrane's default JSON limits
             of 16 MiB and depth 256. Inspect status and content type first. For
-            non-text content, keep `reply.body` as bytes.
+            non-text content, check that `reply.body-error` is `none` before
+            using `reply.body` as bytes. See [[playwright.api.network#response]].
   see-also:
     - playwright.guide.introduction
     - playwright.tutorial.browser-tests

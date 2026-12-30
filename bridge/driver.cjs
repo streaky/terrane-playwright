@@ -3,7 +3,6 @@
 // One local Playwright instance per Terrane browser. This adapter owns only JS
 // handles, event listeners and conversions that require the Node library. It
 // never runs a scenario or evaluates caller-supplied code in the Node process.
-const { createInterface } = require('node:readline');
 const { chromium, firefox, webkit } = require('playwright');
 const engines = new Map(Object.entries({ chromium, firefox, webkit }));
 const objects = new Map();
@@ -41,6 +40,8 @@ function registerPage(page) {
         batch.dropped++;
         return;
       }
+      // JS strings can contain lone UTF-16 surrogates; Terrane strings cannot.
+      if (event.text) event.text = event.text.toWellFormed();
       batch.size += size;
       batch.events.push(event);
     };
@@ -70,9 +71,18 @@ const devices = new Set([
   'keyboard.press', 'keyboard.up', 'keyboard.down', 'keyboard.type', 'keyboard.insertText',
 ]);
 
-async function response(reply) {
-  const value = { status: reply.status(), url: reply.url(), headers: await reply.headersArray() };
-  return { value, body: await reply.body() };
+async function responseInfo(reply) {
+  return { status: reply.status(), url: reply.url(), headers: await reply.headersArray() };
+}
+
+async function captureResponse(reply) {
+  const value = await responseInfo(reply);
+  // A redirect or subsequent navigation can leave just the metadata. The
+  // triggering action already succeeded; don't turn a failed read into a retry.
+  const body = await reply.body().catch(error => {
+    value['body-error'] = String(error).slice(0, 32768).toWellFormed();
+  });
+  return { value, body };
 }
 
 // Register before triggering even when the page responds synchronously. If
@@ -163,12 +173,16 @@ async function dispatch({ id, steps = [], method, args = [] }) {
       await file.saveAs(first);
       return { value: file.suggestedFilename() };
     }
-    case 'clickForResponse': return response(await waitDuring(owner, 'response', second, s => target.click(s), first));
-    case 'gotoForResponse': return response(await waitDuring(owner, 'response', third, s => owner.goto(first, s), second));
-    case 'waitForResponse': return response(await owner.waitForResponse(first, second));
+    case 'clickForResponse': return captureResponse(await waitDuring(owner, 'response', second, s => target.click(s), first));
+    case 'gotoForResponse': return captureResponse(await waitDuring(owner, 'response', third, s => owner.goto(first, s), second));
+    case 'waitForResponse': return captureResponse(await owner.waitForResponse(first, second));
     case 'fetch': {
       const reply = await owner.request.fetch(first, second);
-      try { return await response(reply); } finally { await reply.dispose(); }
+      try {
+        return { value: await responseInfo(reply), body: await reply.body() };
+      } finally {
+        await reply.dispose();
+      }
     }
     case 'events': {
       const batch = observations.get(owner);
@@ -201,16 +215,31 @@ function send(failed, metadata, body) {
   if (size) process.stdout.write(body);
 }
 
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-input.on('line', async line => {
+async function command(line) {
   try {
     const { value, body } = await dispatch(JSON.parse(line));
     if (!stopping) send(false, JSON.stringify(value ?? null, jsonValue), body);
   } catch (error) {
     if (!stopping) send(true, String(error).slice(0, 32768));
   }
+}
+
+// Only LF terminates a command. Decode across UTF-8 chunk boundaries and
+// scan each new chunk once: U+2028 and U+2029 are ordinary JSON string data.
+let partial = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => {
+  let start = 0;
+  let end;
+  while ((end = chunk.indexOf('\n', start)) !== -1) {
+    void command(partial + chunk.slice(start, end));
+    partial = '';
+    start = end + 1;
+  }
+  partial += chunk.slice(start);
 });
-input.once('close', async () => {
+// EOF must still interrupt a command whose Playwright operation is pending.
+process.stdin.once('end', async () => {
   stopping = true;
   if (!browser) return;
   try {

@@ -180,6 +180,10 @@ documentation:
             kind. Events do not include response bodies. If `dropped` is nonzero,
             the list is incomplete; see [[playwright.guide.troubleshooting#limits]].
             Closing the page is not a final drain. Collect evidence first.
+
+            Event messages preserve valid Unicode. An unpaired UTF-16 surrogate
+            in JavaScript text becomes the replacement character U+FFFD, not a
+            dropped event. Other messages in the batch are unaffected.
   see-also:
     - playwright.guide.network
     - playwright.api.input

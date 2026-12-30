@@ -22,18 +22,21 @@ private class response-info implements document-decodable
     status int
     url string
     headers list of response-header
+    body-error string|none
 
 public class api-response
     status int
     url string
     headers list of response-header
     body bytes
+    body-error string|none
 
     private function construct; info response-info, body bytes
         this.status = info.status
         this.url = move info.url
         this.headers = move info.headers
         this.body = move body
+        this.body-error = move info.body-error
 
     function ok bool;
         return this.status >= 200 and this.status < 300
@@ -54,6 +57,9 @@ public class api-response
         return move values
 
     function text string;
+        reason = this.body-error
+        if reason != none
+            throw playwright-error; 'Response body is unavailable: ' + reason
         try
             return this.body.decode; utf8
         catch decode-error
