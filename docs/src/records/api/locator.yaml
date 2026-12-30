@@ -1,0 +1,204 @@
+format: 1
+id: playwright.api.locator
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Locator and frame-locator
+  title-style: text
+  summary: Build and narrow lazy queries, wait for element state, perform strict actions, read the DOM and capture click-triggered results.
+  tags: [playwright, api, locator, frame-locator, bounding-box]
+  blocks:
+    - type: markdown
+      markdown: |-
+        A `page`, `frame-locator` and `locator` all support the queries below.
+        Only a `locator` supports the element operations that follow them. No
+        query construction performs an existence check. See
+        [[playwright.guide.locators]] for examples of choosing a stable selector.
+  sections:
+    - id: queries
+      title: Start or extend a query
+      blocks:
+        - type: example
+          id: query-members
+          title: Synchronous methods on page, frame-locator and locator
+          language: terrane
+          mode: illustrative
+          source: |-
+            function locator locator; selector string
+            function frame-locator frame-locator; selector string
+            function get-by-role locator; role string, name string|none = none, exact bool = false
+            function get-by-role-matching locator; role string, pattern string, flags string = ''
+            function get-by-test-id locator; id string
+            function get-by-text locator; text string, exact bool = false
+            function get-by-text-matching locator; pattern string, flags string = ''
+            function get-by-label locator; text string, exact bool = false
+            function get-by-placeholder locator; text string, exact bool = false
+            function get-by-alt-text locator; text string, exact bool = false
+            function get-by-title locator; text string, exact bool = false
+        - type: markdown
+          markdown: |-
+            `locator` takes a Playwright selector, such as a CSS selector.
+            `frame-locator` scopes later queries to the selected frame's document.
+            `get-by-role` takes a role such as `button`, `heading` or `link` and
+            an optional **accessible name**. `get-by-label` locates the associated
+            control. `get-by-test-id` uses the page's `data-testid` attribute.
+            The other string queries search the indicated text or attribute.
+
+            `exact` requests a case-sensitive whole match instead of the normal
+            substring match. Text matching still normalizes whitespace. The
+            `-matching` variants take JavaScript regular expression source
+            **without** slash delimiters, plus optional flags such as `i`.
+            Invalid patterns can fail when the locator is resolved, not when
+            the recipe is constructed. Treat patterns as trusted test code.
+    - id: narrowing
+      title: Filter a set of matches
+      blocks:
+        - type: example
+          id: narrowing-members
+          title: Synchronous locator methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            function filter locator; has-text string|none = none, has-not-text string|none = none, visible bool|none = none
+            function first locator;
+            function last locator;
+            function nth locator; index int
+        - type: markdown
+          markdown: |-
+            `filter` narrows the existing candidates. Its string tests include
+            descendant text. Leave `visible` absent to keep either state; set
+            it to `false` to select only nonvisible candidates. By contrast, a
+            chained query searches **within** the previous matches. `nth` starts
+            at zero. These operations return another lazy locator and do not
+            modify the original one.
+    - id: actions
+      title: Wait and interact
+      blocks:
+        - type: example
+          id: action-members
+          title: Actions on a single matching element
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function wait-for; state string = 'visible', timeout-ms int|none = none
+            async function click; button string = 'left', timeout-ms int|none = none, force bool = false
+            async function double-click;
+            async function hover;
+            async function focus;
+            async function scroll-into-view;
+            async function fill; value string, timeout-ms int|none = none
+            async function press; key string
+            async function press-sequentially; text string
+            async function check;
+            async function uncheck;
+            async function select-option list of string; value string
+            async function select-options list of string; values list of string
+            async function set-input-files; paths list of string
+            async function upload; name string, mime-type string, data bytes
+        - type: table
+          id: wait-states
+          title: States accepted by wait-for
+          show-header: true
+          columns:
+            - { id: state, title: State, cell: code }
+            - { id: meaning, title: Wait until, cell: text }
+          rows:
+            - { state: attached, meaning: The element is present in the DOM. }
+            - { state: detached, meaning: The element is no longer in the DOM. }
+            - { state: visible, meaning: The element has a nonempty box and is not hidden by visibility. }
+            - { state: hidden, meaning: The element is no longer visible or was removed. }
+        - type: markdown
+          markdown: |-
+            Single-element actions fail on ambiguous matches and wait for the
+            conditions relevant to that action. Visibility alone does not prove
+            a click will reach the target. Choose `left`, `right` or `middle`
+            for `button`. `force` bypasses some checks, not strict matching.
+            For methods without a timeout argument, configure the page or
+            context's [[playwright.api.network#shared|default timeout]].
+
+            Use `fill` for replacement, `press` for a key or shortcut, and
+            `press-sequentially` for individual keystrokes. `check` and `uncheck`
+            request a final state. Selection methods target native select controls
+            and return lists of selected values, including the single-option
+            case. File inputs accept a list of local paths, an empty list to
+            clear the input, or one in-memory file with `upload`. See
+            [[playwright.guide.files#upload]].
+    - id: triggers
+      title: Capture the result of a click
+      blocks:
+        - type: example
+          id: trigger-members
+          title: The operation includes the click
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function click-for-response api-response; pattern string, timeout-ms int|none = none
+            async function click-for-download string; path string, timeout-ms int|none = none
+            async function click-for-popup page; timeout-ms int|none = none
+        - type: markdown
+          markdown: |-
+            Each call registers its waiter before clicking. `click-for-response`
+            returns the first matching [[playwright.api.network#response|response]]
+            using a URL string or glob. `click-for-download` saves to your chosen
+            path and returns the suggested filename. `click-for-popup` returns
+            a new page handle in the browser session. Wait for the popup's own
+            readiness before reading it. Do not also click the same locator.
+    - id: reads
+      title: Read elements and take a screenshot
+      blocks:
+        - type: example
+          id: read-members
+          title: Inspection methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function count int;
+            async function inner-text string;
+            async function text-content string|none;
+            async function input-value string;
+            async function get-attribute string|none; name string
+            async function all-inner-texts list of string;
+            async function all-text-contents list of string;
+            async function is-visible bool;
+            async function is-enabled bool;
+            async function is-disabled bool;
+            async function is-checked bool;
+            async function is-editable bool;
+            async function bounding-box bounding-box|none;
+            async function screenshot bytes; format string = 'png', quality int|none = none, scale string = 'device'
+            async function evaluate document-value; expression string, argument document-value|none = none
+            async function evaluate-all document-value; expression string, argument document-value|none = none
+        - type: markdown
+          markdown: |-
+            `inner-text` reads rendered text; `text-content` reads DOM text
+            including text not displayed. `input-value` reads the current form
+            value. `get-attribute` distinguishes an absent attribute (`none`)
+            from a present empty string; absence of the **element** can time out.
+            For more than one match use `count`, the `all-` methods or
+            `evaluate-all`. These do not guarantee a dynamic list is complete.
+
+            State reads return booleans, not retrying assertions. A `bounding-box`
+            has `x`, `y`, `width` and `height` as floats in CSS pixels relative to
+            the main viewport. Handle `none` when there is no visible box.
+            `screenshot` captures the selected element, not the full page. See
+            [[playwright.api.page#inspection]] for format, quality and scale.
+
+            Element evaluation requires function source. The first argument is
+            the element or the array of matches; an optional document follows it.
+            Return JSON-compatible data. See [[playwright.guide.inspection#elements]].
+  see-also:
+    - playwright.api.input
+    - playwright.guide.files
+    - playwright.guide.network
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

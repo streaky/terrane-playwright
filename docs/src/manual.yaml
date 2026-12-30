@@ -1,0 +1,32 @@
+format: 1
+publication:
+  id: playwright
+  kind: reference
+imports: []
+title: Playwright for Terrane
+landing: playwright.guide.introduction
+navigation:
+  - group: Start here
+    numbering: none
+    children:
+      - source: records/guides/introduction.yaml
+      - source: records/tutorials/first-script.yaml
+      - source: records/tutorials/browser-tests.yaml
+      - source: records/tutorials/http-workflow.yaml
+  - group: Working with a browser
+    numbering: none
+    children:
+      - source: records/guides/locators.yaml
+      - source: records/guides/sessions.yaml
+      - source: records/guides/network.yaml
+      - source: records/guides/inspection.yaml
+      - source: records/guides/files.yaml
+      - source: records/guides/troubleshooting.yaml
+  - group: API reference
+    numbering: none
+    children:
+      - source: records/api/browser.yaml
+      - source: records/api/page.yaml
+      - source: records/api/locator.yaml
+      - source: records/api/input.yaml
+      - source: records/api/network.yaml

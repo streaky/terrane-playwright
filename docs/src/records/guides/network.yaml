@@ -1,0 +1,193 @@
+format: 1
+id: playwright.guide.network
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Control traffic and capture the right response
+  title-style: text
+  summary: Serve a small fixture, capture requests triggered during navigation and clicks, simulate failures and inspect network events.
+  tags: [playwright, network, routing, events, waiting]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Choose the observation you actually need. `goto` reports the main
+        navigation. `goto-for-response` can capture a different request made by
+        that document. `click-for-response` observes what an action triggered.
+        `request.get` sends a **new** HTTP request and does not recover a request
+        already made by the page.
+  sections:
+    - id: trigger
+      title: Capture a response even if it arrives before the action finishes
+      blocks:
+        - type: markdown
+          markdown: |-
+            Try this in place of the form code in the
+            [[playwright.tutorial.first-script#address-form|first application]],
+            keeping `tab` and the surrounding `try` and `finally`. No outside
+            service is needed. The initial page fetches configuration as soon
+            as its script runs. The button makes a second request that updates
+            the page.
+        - type: example
+          id: capture
+          title: Observe startup data and the result of a click
+          language: terrane
+          mode: illustrative
+          source: |-
+            html = >>
+                <button onclick="fetch('/quote').then(r => r.json()).then(q => document.querySelector('p').textContent = q.price)">Get quote</button>
+                <p></p>
+                <script>fetch('/currency')</script>
+            await tab.fulfill-route; 'https://shop.test/cart', move html
+            await tab.fulfill-route; '**/currency', 'GBP', 'text/plain'
+            await tab.fulfill-route; '**/quote', '{"price":"£12"}', 'application/json', 201
+
+            currency = await tab.goto-for-response; 'https://shop.test/cart', '**/currency'
+            print; (currency.text;)
+            button = tab.get-by-role; 'button', 'Get quote'
+            reply = await button.click-for-response; '**/quote', timeout-ms = 5000
+            if reply.status != 201
+                throw playwright-error; 'Could not create quote'
+            amount = (reply.json;).field; 'price'
+            if amount.failed
+                throw playwright-error; 'Missing quote price'
+            result = tab.get-by-text; amount.value.scalar, exact = true
+            await result.wait-for;
+            print; (await result.inner-text;)
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              GBP
+              £12
+        - type: markdown
+          markdown: |-
+            The combined operations register a waiter **before** triggering the
+            action. Do not click first and then call `wait-for-response`: the
+            response might already be gone. A separate `wait-for-response` is
+            useful when the page will make another request on its own, such as
+            the next refresh of a live dashboard.
+
+            A successful response does not prove the UI consumed it. The final
+            `wait-for` observes the rendered price independently. For an action
+            that can produce multiple responses, make the pattern specific:
+            the waiter returns the first match, not necessarily a successful one.
+    - id: patterns
+      title: Match the complete URL
+      blocks:
+        - type: table
+          id: globs
+          title: Playwright string patterns
+          show-header: true
+          columns:
+            - { id: pattern, title: Pattern, cell: code }
+            - { id: selects, title: Use it for, cell: text }
+          rows:
+            - pattern: https://shop.test/cart
+              selects: The exact URL, not a different origin or an extra query string.
+            - pattern: '**/api/quotes/*'
+              selects: A final path segment below /api/quotes/. A single star does not cross a slash.
+            - pattern: '**/preview?project=*'
+              selects: A literal question mark and the query text. The star can also match additional query parameters.
+            - pattern: '**/*.{png,jpg}'
+              selects: URLs ending in either extension at any path depth.
+        - type: markdown
+          markdown: |-
+            A double star can cross path separators. A pattern must match the
+            **whole** URL. Include the query string or allow for it. Prefer
+            full URLs when the origin matters. The Terrane API accepts strings,
+            not host-language predicates. Regular expressions for locator text
+            are a different feature.
+    - id: routing
+      title: Exercise an error path, then remove the route
+      blocks:
+        - type: markdown
+          markdown: |-
+            The next fragment uses a fresh `tab`. An HTTP 503 is a completed
+            HTTP exchange. Aborting a route instead produces a transport failure,
+            which the browser exposes as a rejected fetch. Install the route
+            before visiting the page or triggering the request.
+        - type: example
+          id: outage
+          title: Compare an HTTP error with an unavailable network
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.fulfill-route; '**/home', '<title>Status</title>'
+            await tab.fulfill-route; '**/health', 'busy', 'text/plain', 503
+            _ = await tab.goto; 'https://system.test/home'
+            status = await tab.evaluate; 'fetch("/health").then(r => r.status)'
+            print; status.scalar
+            await tab.unroute; '**/health'
+            await tab.abort-route; '**/health'
+            failed = await tab.evaluate; 'fetch("/health").then(() => false, () => true)'
+            print; failed.scalar
+            await tab.unroute; '**/health'
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              503
+              true
+        - type: markdown
+          markdown: |-
+            A page route applies to browser traffic from that page. Use a
+            context route for every page in a session, including a popup's first
+            navigation. Remove a route on the same owner with the same pattern.
+            After removal a request can reach the real network unless another
+            route handles it. Service workers can intercept requests before
+            routing sees them.
+        - type: admonition
+          id: boundaries
+          kind: important
+          title: An API request is not page traffic
+          markdown: |-
+            `tab.request;` and `context.request;` share browser cookies, but
+            their calls do not go through these routes. Use a real test service
+            for API requests, as in [[playwright.tutorial.http-workflow]]. Do
+            not rely on a route to confine traffic to a test environment.
+    - id: diagnostics
+      title: Find out what happened without repeating an action
+      blocks:
+        - type: markdown
+          markdown: |-
+            After the outage example, drain the page's event batch. This is
+            useful for seeing request order or a failed fetch. It is not a
+            response-body archive. For the body, arrange a waiter at the time
+            of the action.
+        - type: example
+          id: drain
+          title: Inspect failed requests and detect lost observations
+          language: terrane
+          mode: illustrative
+          source: |-
+            batch = await tab.events;
+            for event in batch.events
+                if event.kind == 'requestfailed'
+                    print; event.method, ' ', event.url, ': ', event.text
+            if batch.dropped > 0
+                print; 'Events omitted: ', batch.dropped
+        - type: markdown
+          markdown: |-
+            A drain returns what has arrived so far and resets the buffer and
+            drop count. Wait for the relevant application state before draining;
+            later events may still arrive. Read the [[playwright.api.page#events|event fields]]
+            before using one field for several event kinds. Redact sensitive
+            URLs and messages before publishing logs.
+  see-also:
+    - playwright.guide.sessions
+    - playwright.api.network
+    - playwright.api.page
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

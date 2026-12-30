@@ -1,0 +1,207 @@
+format: 1
+id: playwright.guide.sessions
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Keep users separate and share a login with HTTP
+  title-style: text
+  summary: Decide when to open a browser, context or page, carry cookies between API calls and tabs, and reuse a storage snapshot safely.
+  tags: [playwright, sessions, cookies, authentication, requests]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Think of a browser as the process you pay to launch, a context as a
+        user session and a page as a tab. A request client belongs to that
+        session too. Two tabs in one context are not two independent users.
+  sections:
+    - id: ownership
+      title: Choose the lifetime before opening a tab
+      blocks:
+        - type: table
+          id: topology
+          title: Common arrangements
+          show-header: true
+          columns:
+            - { id: scenario, title: Scenario, cell: text }
+            - { id: choice, title: Create, cell: text }
+            - { id: why, title: Consequence, cell: text }
+          rows:
+            - scenario: Quick one-page script
+              choice: A page directly from the browser
+              why: The page owns a fresh context. Closing it also closes that context.
+            - scenario: One user in two tabs
+              choice: One explicit context and two pages from it
+              why: Cookies are shared. Closing a single tab leaves the other tab usable.
+            - scenario: Member and guest
+              choice: Two contexts on one browser
+              why: Each has its own storage and cookie jar. Await one operation at a time.
+            - scenario: Two concurrent workflows
+              choice: Two separately launched browsers
+              why: Each has an independent driver connection and command deadline.
+        - type: markdown
+          markdown: |-
+            Use an explicit context for multi-tab work, traces, or HTTP setup
+            before the first page. Changing a context's cookies affects matching
+            requests from all its tabs. Storage still obeys origin and cookie
+            rules: a cookie scoped to one domain does not grant access to another.
+    - id: snapshot
+      title: Prove that two tabs share a session but another user does not
+      blocks:
+        - type: markdown
+          markdown: |-
+            Run this inside the `try` block of the first script with `driver`
+            already launched, **instead of** its page and form code. Import
+            `context-options` alongside `launch`. The route supplies a small
+            local document at a real HTTP origin without contacting an external
+            site. The cookie is a demonstration value, not a credential.
+        - type: example
+          id: isolation
+          title: Share, clear and restore a cookie
+          language: terrane
+          mode: illustrative
+          source: |-
+            url = 'https://account.test/inbox'
+            member = await driver.new-context;
+            await member.fulfill-route; url, '<title>Inbox</title>'
+            first = await member.new-page;
+            _ = await first.goto; url
+            _ = await first.evaluate; 'document.cookie = "demo=member; Path=/"'
+            second = await member.new-page;
+            _ = await second.goto; url
+            print; (await second.evaluate; 'document.cookie').scalar
+
+            guest = await driver.new-context;
+            print; (await guest.cookies;).encoded
+            saved = await member.storage-state;
+            await member.clear-cookies;
+            print; (await member.cookies;).encoded
+            restored = await driver.new-context; (instance context-options; { storage-state = saved })
+            print; ((await restored.cookies;).length;)
+            await restored.close;
+            await guest.close;
+            await member.close;
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              demo=member
+              []
+              []
+              1
+        - type: markdown
+          markdown: |-
+            `storage-state` returns a document containing cookies and origin
+            storage such as local storage. The new context receives a copy, not
+            a live link to `member`. The snapshot is not a saved browser: it does
+            not restore tabs, routes, in-memory application state or session
+            storage. There is no IndexedDB opt-in in this API. Clearing cookies
+            does not clear all other storage; start a new context for a clean user.
+        - type: admonition
+          id: secrets
+          kind: warning
+          title: A session snapshot can act as its user
+          markdown: |-
+            Use in-memory documents by default. The `storage-state` option
+            accepts a document object, not a file path or a JSON string. If you
+            persist state yourself, protect it as a credential and invalidate
+            stale test sessions. Never print real cookie values, commit state
+            files or upload them with public CI artifacts.
+    - id: api-login
+      title: Log in over HTTP before opening the UI
+      blocks:
+        - type: markdown
+          markdown: |-
+            The next helper targets a service **you supply**: `POST /session`
+            accepts URL-encoded fields, sets a cookie and responds with 303;
+            `GET /account` displays an Account heading only after login. Use
+            your own endpoints and authentication policy. Import `map` from
+            `/core/collections` and `browser-context`, `request-options` and
+            `playwright-error` from `/streaky/playwright`. Call the helper with
+            an explicit context, an origin without a trailing slash and test
+            credentials from trusted configuration.
+        - type: example
+          id: sign-in
+          title: Inspect the redirect before following it in a page
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function check-account; context browser-context, origin string, user string, password string
+                fields map of string, string = map;
+                fields.set; 'username', user
+                fields.set; 'password', password
+                options = instance request-options; {
+                    form = move fields
+                    max-redirects = 0
+                }
+                api = context.request;
+                reply = await api.post; origin + '/session', move options
+                if reply.status != 303
+                    throw playwright-error; 'Unexpected sign-in status: ' + reply.status
+                tab = await context.new-page;
+                _ = await tab.goto; origin + '/account'
+                heading = tab.get-by-role; 'heading', 'Account', exact = true
+                await heading.wait-for;
+        - type: markdown
+          markdown: |-
+            `max-redirects = 0` keeps the initial response visible. Without it
+            you might inspect the final HTML response rather than the login
+            response. A page's `request;` and its context's `request;` use the
+            same cookies. There is no need to split a `Set-Cookie` header or
+            inject the cookie with JavaScript.
+
+            Cookie sharing does not run the login page's JavaScript, obtain a
+            CSRF token for you, or synthesize a bearer header from local storage.
+            Follow your application's actual login contract. For tests about
+            the login form itself, use the [[playwright.guide.locators|UI controls]]
+            instead of bypassing them with an API request.
+    - id: requests
+      title: Send JSON and check the response before decoding
+      blocks:
+        - type: markdown
+          markdown: |-
+            Suppose the service accepts a JSON string as the new display name
+            at `PUT /profile/name` and returns a JSON object. This helper uses
+            a Terrane document so quotes in the name cannot change the payload.
+            Import `make-document-string` from `/core/documents` in addition to
+            the Playwright types above.
+        - type: example
+          id: put-name
+          title: Use fetch for verbs other than GET and POST
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function rename-profile; context browser-context, origin string, name string
+                api = context.request;
+                options = instance request-options; { json = (make-document-string; name) }
+                options.headers.set; 'Accept', 'application/json'
+                reply = await api.fetch; origin + '/profile/name', 'PUT', move options
+                if not (reply.ok;)
+                    throw playwright-error; 'Rename returned HTTP ' + reply.status
+                result = reply.json;
+                updated = result.field; 'name'
+                if updated.failed or updated.value.scalar != name
+                    throw playwright-error; 'Profile name was not saved'
+        - type: markdown
+          markdown: |-
+            Match the body to the server: `form` is a string map, `json` is
+            a document, and `data` is text. Only one may be set. A document
+            string is not a JSON object: if your endpoint expects an object,
+            build that document rather than wrapping serialized JSON in
+            `make-document-string`. See [[playwright.api.network#request-options]].
+  see-also:
+    - playwright.api.browser
+    - playwright.api.network
+    - playwright.tutorial.http-workflow
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

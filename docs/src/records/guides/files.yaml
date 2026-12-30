@@ -1,0 +1,223 @@
+format: 1
+id: playwright.guide.files
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Upload files, handle popups and save evidence
+  title-style: text
+  summary: Choose between bytes and paths, take stable screenshots, save a download under a trusted name and record a trace for later inspection.
+  tags: [playwright, uploads, downloads, screenshots, traces, popups]
+  blocks:
+    - type: markdown
+      markdown: |-
+        Screenshots **return bytes** to Terrane. Downloads and traces are
+        **written by the driver** to a path you supply. Decide where the
+        evidence should live before starting a test. A relative path is based
+        on the running process's working directory, not the source file or
+        the JavaScript adapter's directory.
+
+        Use the examples with a fresh `tab` as in
+        [[playwright.tutorial.first-script]]. Each section stands on its own.
+        Prefer an empty, private output directory so a run cannot overwrite
+        another run's evidence.
+  sections:
+    - id: upload
+      title: Populate a file input
+      blocks:
+        - type: example
+          id: memory-upload
+          title: Supply a generated file and inspect what the browser received
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<label>Attachment <input type="file"></label>'
+            attachment = tab.get-by-label; 'Attachment'
+            await attachment.upload; 'note.txt', 'text/plain', b'from Terrane'
+            observed = await attachment.evaluate; 'el => el.files[0].text()'
+            print; observed.scalar
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              from Terrane
+        - type: markdown
+          markdown: |-
+            `upload` supplies one file from bytes. The name and MIME type are
+            metadata exposed to the page. This changes the file input; it does
+            not press a submit button or confirm that the server stored anything.
+
+            For existing files, use `set-input-files` on the input instead of
+            invoking a native file chooser. Import `list` from `/core/collections`.
+            The driver must be able to read each path. The following fragment
+            assumes two local files and an input that permits multiple selection.
+        - type: example
+          id: disk-upload
+          title: Select two files and then clear the input
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<input type="file" multiple>'
+            picker = tab.locator; 'input[type=file]'
+            await picker.set-input-files; (list; 'plan.txt', 'notes.txt')
+            print; (await picker.evaluate; 'el => el.files.length').scalar
+            empty list of string = list;
+            await picker.set-input-files; move empty
+        - type: markdown
+          markdown: |-
+            Path-based selection avoids sending Base64 in the Terrane command.
+            For byte uploads, allow for Base64 expansion and the other fields
+            in the [[playwright.guide.troubleshooting#limits|request limit]].
+    - id: download
+      title: Save a download before closing its context
+      blocks:
+        - type: example
+          id: save-as
+          title: Choose the destination yourself
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<a download="statement.txt" href="data:text/plain,paid">Save receipt</a>'
+            link = tab.get-by-role; 'link', 'Save receipt'
+            suggested = await link.click-for-download; 'receipt.txt'
+            print; suggested
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              statement.txt
+        - type: markdown
+          markdown: |-
+            The bytes were saved to **receipt.txt**. The returned string is
+            only the filename suggested by the site. Do not use untrusted names
+            as paths. `click-for-download` installs the listener and clicks once;
+            there is no preliminary click. Allow downloads on the context and
+            keep it open until the save completes. For an assertion about file
+            contents, read the saved file with a bounded Terrane filesystem read.
+    - id: popup
+      title: Follow a new window without losing the original page
+      blocks:
+        - type: example
+          id: new-window
+          title: Use the page returned by the click
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<title>Order</title><a target="_blank" href="about:blank">Print</a>'
+            link = tab.get-by-role; 'link', 'Print'
+            popup = await link.click-for-popup;
+            try
+                await popup.set-content; '<title>Print view</title>'
+                print; (await popup.title;)
+            finally
+                await popup.close;
+            print; (await tab.title;)
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              Print view
+              Order
+        - type: markdown
+          markdown: |-
+            The example supplies content for the blank popup. On a real site,
+            wait for the popup's own URL or a control in the loaded page instead.
+            If the link navigates in the same tab, use `click` followed by
+            `wait-for-url` on that tab. A popup waiter would time out.
+    - id: screenshots
+      title: Turn a screenshot into a file
+      blocks:
+        - type: markdown
+          markdown: |-
+            Add `filesystem` to the first project's `profile.capabilities` for
+            this example. Import `filesystem-capability` and `filesystem-write-atomic`
+            from `/core/filesystem`, and `path` from `/core/filesystem/paths`.
+            A successful browser capture does not imply a successful file write.
+        - type: example
+          id: save-screenshot
+          title: Capture just the receipt and check the write result
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-viewport-size; 800, 600
+            await tab.set-content; '<article><h1>Receipt</h1><p>Paid</p></article>'
+            receipt = tab.get-by-role; 'article'
+            await receipt.wait-for;
+            image = await receipt.screenshot; scale = 'css'
+            saved = filesystem-write-atomic; (filesystem-capability;), (instance path; 'receipt.png'), move image
+            if saved.failed
+                throw playwright-error; saved.message
+        - type: markdown
+          markdown: |-
+            For a viewport screenshot, use `tab.screenshot;`. For the current
+            document extent, pass `full-page = true`. Full-page capture does
+            not prove that an infinite list has loaded every item. Wait for
+            fonts, images and application-specific work before comparing pixels.
+            Keep browser build, fonts, viewport, scale and test data stable.
+
+            PNG is the default. For JPEG specify `format = 'jpeg'` and, if
+            desired, `quality = 85`. Changing the filename extension does not
+            change the encoding. The named arguments also avoid confusing the
+            page's extra `full-page` parameter with the locator's `format`.
+    - id: tracing
+      title: Save an interaction trace
+      blocks:
+        - type: markdown
+          markdown: |-
+            Start tracing on an explicit context before the work you want to
+            inspect. Use this in place of the first script's `new-page` and
+            form code; keep its outer browser cleanup. Stop while the context
+            is still open. The trace viewer is a separate local tool; no trace
+            upload is required.
+        - type: example
+          id: trace
+          title: Record interactions in the context
+          language: terrane
+          mode: illustrative
+          source: |-
+            context = await driver.new-context;
+            await context.start-tracing;
+            try
+                tab = await context.new-page;
+                await tab.set-content; '<button onclick="this.textContent = 123">Continue</button>'
+                button = tab.get-by-role; 'button', 'Continue'
+                await button.click;
+                done = tab.get-by-text; '123'
+                await done.wait-for;
+            finally
+                if driver.is-open;
+                    await context.stop-tracing; 'session.zip'
+            await context.close;
+        - type: example
+          id: viewer
+          title: From browser-check with the driver installed in the sibling library
+          language: sh
+          mode: illustrative
+          source: |-
+            node ../playwright/.trn/playwright/node_modules/playwright/cli.js show-trace "$PWD/session.zip"
+        - type: markdown
+          markdown: |-
+            `is-open` is a local session check, not a guarantee that the context
+            survived. A retired session cannot deliver a trace. If preserving the
+            original failure is critical, report a secondary capture failure
+            separately rather than letting it replace the original exception.
+            Traces can contain input values, page snapshots and network traffic.
+            Treat them at least as carefully as screenshots and test credentials.
+  see-also:
+    - playwright.api.browser
+    - playwright.api.page
+    - playwright.api.locator
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

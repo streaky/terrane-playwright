@@ -1,0 +1,180 @@
+format: 1
+id: playwright.tutorial.first-script
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Write your first browser script
+  title-style: text
+  summary: Create a consumer project, fill in a real HTML form and check the submitted name without running a server.
+  tags: [playwright, tutorial, forms, getting-started]
+  blocks:
+    - type: markdown
+      markdown: |-
+        The example gives a browser a small address form. It types a recipient's
+        name, clicks the button and checks the confirmation. The page handles
+        the submission locally, so there is no site to deploy or account to create.
+        The HTML belongs to the example page; all automation is Terrane.
+  sections:
+    - id: project
+      title: Create a project beside the library
+      blocks:
+        - type: markdown
+          markdown: |-
+            Complete [[playwright.guide.introduction#install]] first. Starting in
+            the `playwright` checkout with the driver exported, create a sibling
+            directory named `browser-check` and enter it.
+        - type: example
+          id: directory
+          title: Create the source directory
+          language: sh
+          mode: illustrative
+          source: |-
+            mkdir -p ../browser-check/src
+            cd ../browser-check
+        - type: markdown
+          markdown: |-
+            Save the following two files. The dependency path is relative to
+            `browser-check/package.toml`. If the library lives somewhere else,
+            change the path but keep the identity `streaky.playwright` and the
+            import `/streaky/playwright`. If adding this to an existing project,
+            merge the dependency and allow `process` in its current profile.
+        - type: example
+          id: address-form
+          title: Complete browser-check application
+          language: terrane
+          mode: run
+          files:
+            - path: package.toml
+              language: toml
+              source: |-
+                package = "browser-check"
+                artifact = "executable"
+                rust-toolchain = "pinned"
+
+                [namespaces]
+                browser-check = "src"
+
+                [terrane-dependencies.streaky.playwright]
+                path = "../playwright"
+
+                [profile]
+                capabilities = ["process"]
+            - path: src/main.trn
+              language: terrane
+              source: |-
+                namespace browser-check
+
+                from /streaky/playwright import launch, playwright-error
+
+                async function main;
+                    driver = await launch;
+                    try
+                        tab = await driver.new-page;
+                        html = >>
+                            <form onsubmit="event.preventDefault(); result.textContent = recipient.value">
+                              <label>Recipient <input id="recipient" required></label>
+                              <button>Confirm address</button>
+                            </form>
+                            <h1 id="result"></h1>
+                        await tab.set-content; move html
+
+                        field = tab.get-by-label; 'Recipient'
+                        await field.fill; 'River & Rail'
+                        confirm = tab.get-by-role; 'button', 'Confirm address', exact = true
+                        await confirm.click;
+
+                        heading = tab.get-by-role; 'heading'
+                        await heading.wait-for; timeout-ms = 3000
+                        actual = await heading.inner-text;
+                        if actual != 'River & Rail'
+                            throw playwright-error; 'Unexpected recipient: ' + actual
+                        print; 'Confirmed: ', actual
+                    finally
+                        await driver.close;
+          entry: package.toml
+          response:
+            kind: stdout
+            language: text
+            display: shown
+            content: |-
+              Confirmed: River & Rail
+    - id: run
+      title: Check, then run
+      blocks:
+        - type: example
+          id: commands
+          title: From browser-check
+          language: sh
+          mode: illustrative
+          source: |-
+            terrane check .
+            terrane run .
+        - type: markdown
+          markdown: |-
+            Checking exercises the Terrane dependency and profile. Running also
+            starts Node and a headless browser. If the check passes but launch
+            fails, start with [[playwright.guide.troubleshooting#startup]].
+
+            Change the expected name in the comparison, but not in `fill`, and
+            run again. The check should now fail with the observed value. Put
+            the original name back before continuing.
+    - id: read-the-script
+      title: Which calls need await?
+      blocks:
+        - type: markdown
+          markdown: |-
+            `launch` starts a browser. Its `new-page` shortcut creates a page in
+            a private context. `set-content` installs the HTML in that page. All
+            three do work outside your Terrane process, so each is awaited.
+
+            `get-by-label` and `get-by-role` only describe **how to find** an
+            element. They are synchronous. `fill`, `click`, `wait-for` and
+            `inner-text` resolve that description against the page at the time
+            of the call. Calling `get-by-role` does not prove an element exists.
+
+            The empty heading initially has no height. Waiting for it to become
+            visible lets the page update before the read. The comparison checks
+            what the user would see, not just that the click was dispatched.
+            `finally` closes the browser on success and on failure.
+    - id: use-a-site
+      title: Move from HTML to an application
+      blocks:
+        - type: markdown
+          markdown: |-
+            For a running site, replace the HTML and `set-content` with `goto`.
+            Use the site's actual labels and roles. A server can return a normal
+            HTTP response with a failing status, so inspect it before looking for
+            a missing form. This fragment assumes a server you control at the
+            indicated address and belongs inside the `try` block after `new-page`.
+        - type: example
+          id: live-page
+          title: Require a successful HTTP navigation
+          language: terrane
+          mode: illustrative
+          source: |-
+            opened = await tab.goto; 'http://127.0.0.1:8080/address'
+            if opened != none
+                if not (opened.ok;)
+                    throw playwright-error; 'Address form returned HTTP ' + opened.status
+            else
+                throw playwright-error; 'Expected an HTTP response'
+        - type: markdown
+          markdown: |-
+            For a site with no fixed port, see [[playwright.tutorial.http-workflow]].
+            To turn the check into a native `test-*` function, keep this project
+            and continue with [[playwright.tutorial.browser-tests]].
+  see-also:
+    - playwright.guide.locators
+    - playwright.api.browser
+provenance:
+  specification: []
+  conformance: []
+  compiler: null

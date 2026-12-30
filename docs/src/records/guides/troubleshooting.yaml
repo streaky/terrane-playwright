@@ -1,0 +1,193 @@
+format: 1
+id: playwright.guide.troubleshooting
+kind: topic
+surface: null
+lifecycle:
+  status: current
+  stability: experimental
+  since: unversioned
+  deprecated-since: null
+  removed-in: null
+  replacement: null
+documentation:
+  status: complete
+  title: Diagnose failures and decide when to relaunch
+  title-style: text
+  summary: Distinguish launch, browser, HTTP and transport failures, choose deadlines and preserve useful evidence without retrying unsafe actions.
+  tags: [playwright, errors, diagnostics, timeouts, limits]
+  blocks:
+    - type: markdown
+      markdown: |-
+        First identify **which operation failed**. A missing driver prevents
+        launch. A strict locator failure means the browser answered. An HTTP
+        500 is usually a response to inspect, not an exception. A cancelled
+        exchange can leave the server's work completed even though Terrane never
+        received its result. The recovery is different in each case.
+  sections:
+    - id: startup
+      title: When the browser will not start
+      blocks:
+        - type: table
+          id: launch-checklist
+          title: Narrow the failure from build to browser
+          show-header: true
+          columns:
+            - { id: symptom, title: Symptom, cell: text }
+            - { id: action, title: Check first, cell: markdown }
+          rows:
+            - symptom: The compiler cannot resolve the library
+              action: Check the dependency identity and path relative to the consumer manifest. The driver path cannot fix a missing Terrane dependency.
+            - symptom: The profile forbids a capability
+              action: Include `process` in the active application or test profile. Add `filesystem` for Terrane file operations.
+            - symptom: Cannot start Playwright driver
+              action: Verify the Node executable is present and executable for this runtime user. Set `launch-options.node` explicitly when PATH differs.
+            - symptom: Unexpected EOF or the driver exits immediately
+              action: Check the absolute path to `driver.cjs`, its sibling `node_modules` and Node version. Re-run setup rather than copying the single script.
+            - symptom: Browser executable does not exist
+              action: Provision the selected engine as the runtime user. Check for a stale `executable-path` or a headed launch with only the headless shell installed.
+            - symptom: Browser exits on startup
+              action: Check system libraries, sandbox support and the display required for headed mode. Do not disable the sandbox as a routine fix.
+            - symptom: Works in a terminal but fails in a native test
+              action: Supply an absolute driver path through `test-arguments` and check the test profile, working directory and runner deadline.
+        - type: markdown
+          markdown: |-
+            If you can launch, try [[playwright.tutorial.first-script]] before
+            debugging the real site. It removes DNS, service readiness, login
+            and application data from the problem. Then run a single selected
+            test with `--show-output`.
+    - id: deadlines
+      title: Three deadlines, three different meanings
+      blocks:
+        - type: table
+          id: budgets
+          title: Timeouts do not all start at the same point
+          show-header: true
+          columns:
+            - { id: layer, title: Layer, cell: code }
+            - { id: default, title: Default, cell: text }
+            - { id: effect, title: What expires, cell: text }
+          rows:
+            - layer: timeout-ms
+              default: 30,000 ms
+              effect: Browser startup and the default for Playwright operations that support a timeout. A reported action timeout normally leaves the browser usable.
+            - layer: command-timeout-ms
+              default: 120,000 ms
+              effect: One complete driver exchange, including I/O. Hitting this retires the browser session and all its handles.
+            - layer: terrane test --timeout
+              default: 30 s per case unless configured
+              effect: The entire isolated test, including browser startup, all actions and cleanup. An expired runner deadline can prevent evidence collection.
+        - type: markdown
+          markdown: |-
+            The defaults are independent. In particular the default runner can
+            terminate a case before the default driver deadline. For a short
+            local check try a 5-second action limit, a 15-second command limit
+            and a 60-second case budget, then size them for the slowest expected
+            operation and total number of steps. A `timeout-ms` passed to one
+            call does not extend the transport or runner deadline.
+
+            Use `set-default-timeout` on a page or context for later supported
+            operations. Per-call timeouts are useful for one slow transition.
+            An evaluation that returns an unresolved promise has no locator
+            wait to expire; the command deadline is the outer guard. The
+            driver uses host elapsed time even under a virtual Terrane test clock.
+    - id: recovery
+      title: Inspect a failed action without hiding it
+      blocks:
+        - type: markdown
+          markdown: |-
+            Catch `playwright-error` when there is something useful to do.
+            For example, this deliberate wait for an absent control checks
+            whether the page is still available and reports the current title.
+            Put it inside the first script's `try` with a fresh `tab`. The last
+            line propagates failure rather than turning a failed check into a pass.
+        - type: example
+          id: failure-context
+          title: Add context to a failed wait
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.set-content; '<title>Cart</title><button>Review</button>'
+            submit = tab.get-by-role; 'button', 'Place order'
+            try
+                await submit.wait-for; timeout-ms = 500
+            catch playwright-error as problem
+                if driver.is-open;
+                    if not (await tab.is-closed;)
+                        print; 'Page at failure: ', (await tab.title;)
+                throw playwright-error; 'Checkout: ' + problem.message
+        - type: markdown
+          markdown: |-
+            `is-open` describes the local session. It does not perform a health
+            check. If the remote browser itself is failing, even a diagnostic
+            call can fail. Keep that in mind when deciding whether to collect a
+            screenshot, [[playwright.guide.network#diagnostics|drain events]] or
+            [[playwright.guide.files#tracing|stop a trace]]. Avoid recording secrets.
+
+            A completed error reply, such as a strictness violation or failed
+            wait, does not by itself retire the driver. A broken exchange,
+            command deadline or in-flight cancellation does. Discard **all**
+            pages, contexts, clients, input devices and locators for a retired
+            session and create them from a new `launch`. Closing an already
+            closed browser is safe.
+        - type: admonition
+          id: duplicates
+          kind: warning
+          title: Do not automatically repeat writes
+          markdown: |-
+            An interrupted payment click, upload or POST may already have reached
+            your application. Check the server-side result using a stable order
+            or operation ID before deciding whether another attempt is safe.
+    - id: flaky-tests
+      title: When a check fails intermittently
+      blocks:
+        - type: markdown
+          markdown: |-
+            - **Strict mode violation:** inspect the current matches, then scope
+              by row, dialog or frame. Avoid guessing an index.
+            - **Visible check returned false:** wait for the expected result
+              rather than asserting an immediate observation during a transition.
+            - **Missed response or popup:** use the matching `click-for-*` or
+              `goto-for-response` operation, not two separate calls.
+            - **Another operation is active:** serialize work on that browser.
+              More contexts isolate cookies, not command streams. Launch separate
+              browsers for concurrent flows.
+            - **Missing events:** drain after a known application signal and
+              check `dropped`. Batches are bounded, not a permanent log.
+    - id: limits
+      title: Size limits and safer alternatives
+      blocks:
+        - type: table
+          id: transfers
+          title: Per-command and per-page limits
+          show-header: true
+          columns:
+            - { id: data, title: Data, cell: text }
+            - { id: limit, title: Limit, cell: text }
+            - { id: alternative, title: If you reach it, cell: text }
+          rows:
+            - data: Encoded command
+              limit: 16 MiB including framing newline
+              alternative: Use a local file path for large uploads. In-memory bytes are Base64 encoded inside this budget.
+            - data: Reply metadata or evaluation result
+              limit: 16 MiB
+              alternative: Extract just the needed fields rather than the entire page or data set.
+            - data: Binary reply
+              limit: 64 MiB
+              alternative: Capture a smaller region or use a browser download saved directly to disk. API response bodies are buffered.
+            - data: Event batch
+              limit: 256 records by default; at most 4096 and 1,048,576 UTF-16 code units of retained URL, method and message text per page
+              alternative: Drain more often. A capacity of zero disables collection. Overflow drops new records and increments the dropped count.
+        - type: markdown
+          markdown: |-
+            A successful binary transfer does not guarantee that `reply.json;`
+            can parse it. That operation also uses Terrane's default JSON limits
+            of 16 MiB and depth 256. Inspect status and content type first. For
+            non-text content, keep `reply.body` as bytes.
+  see-also:
+    - playwright.guide.introduction
+    - playwright.tutorial.browser-tests
+    - playwright.api.browser
+provenance:
+  specification: []
+  conformance: []
+  compiler: null
