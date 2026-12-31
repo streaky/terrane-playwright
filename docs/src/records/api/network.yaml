@@ -112,6 +112,20 @@ documentation:
             closes. If a test needs to prove delivery, check the receiving
             listener. An empty blocked batch does not confirm delivery.
 
+            Guarded contexts disable Speculation Rules prefetching and
+            prerendering, even for permitted URLs. No request is sent for a
+            suppressed candidate, so there is no `blocked` event. Visiting
+            the URL still checks the policy. Ordinary `<link rel="prefetch">`
+            requests go through the policy as usual.
+
+            These controls apply to a whole Chromium process. The first
+            guarded context starts a second process, shared by all guarded
+            contexts on that browser and closed by `browser.close;`. Contexts
+            without a policy keep their original settings. Use Playwright's
+            matching Chromium build: a custom executable may ignore the
+            speculative loading controls. Do not set `PrefetchSchedulerTesting`
+            in `launch-options.args`; guarded contexts reject that override.
+
             Service worker registration is blocked. `SharedWorker` is
             unavailable in guarded windows because shared workers do not use
             the page's routes. `WebSocketStream` is unavailable in both

@@ -1,6 +1,6 @@
 'use strict';
 
-// One local Playwright instance per Terrane browser. This adapter owns only JS
+// One local driver per Terrane browser. This adapter owns only JS
 // handles, event listeners and conversions that require the Node library. It
 // never runs a scenario or evaluates caller-supplied code in the Node process.
 const { EventEmitter } = require('node:events');
@@ -14,7 +14,7 @@ const policies = new WeakMap();
 const holds = new WeakMap();
 const staticRoutes = new WeakMap();
 let nextId = 1;
-let browser, timeout, capacity, stopping = false;
+let browser, guardedBrowser, launchOptions, timeout, capacity, stopping = false;
 
 function remember(object) {
   const id = nextId++;
@@ -115,15 +115,51 @@ function requestPolicy({ origin, paths, images }, baseURL) {
   };
 }
 
+// Speculation Rules GETs bypass both Playwright and CDP Fetch. Disabling
+// prerender alone still permits a prefetch. On the pinned Chromium, give
+// neither the base nor the burst prefetch queue a slot. These switches are
+// process-wide, so only policy contexts share this second browser.
+async function guardedLaunchOptions() {
+  const session = await browser.newBrowserCDPSession();
+  try {
+    // Chromium takes the last occurrence of each switch. Preserve the
+    // caller's effective feature lists, or Playwright's defaults otherwise.
+    const { commandLine } = await session.send('SystemInfo.getInfo');
+    const defaults = commandLine.split(' ');
+    const args = [...(launchOptions.args ?? [])];
+    for (const [prefix, feature] of [
+      ['--disable-features=', 'Prerender2'],
+      ['--enable-features=', 'PrefetchSchedulerTesting:kPrefetchSchedulerTestingActiveSetSizeLimitForBase/0/kPrefetchSchedulerTestingActiveSetSizeLimitForBurst/0'],
+    ]) {
+      const matches = arg => arg.startsWith(prefix);
+      const current = args.findLast(matches) ?? defaults.find(matches);
+      if (!current) throw Error('Cannot read Chromium feature switches for a request policy');
+      if (current.includes('PrefetchSchedulerTesting'))
+        throw Error('Request policies require control of Chromium’s PrefetchSchedulerTesting feature');
+      args.push(current + (current === prefix ? '' : ',') + feature);
+    }
+    return { ...launchOptions, args };
+  } finally {
+    await session.detach();
+  }
+}
+
+async function launchBrowser(engine, options) {
+  const instance = await engine.launch(options);
+  if (stopping) await instance.close(); // EOF during launch.
+  return instance;
+}
+
 async function openContext(options, singlePage) {
   const { requestPolicy: rules, ...settings } = options;
   if (!rules) return singlePage ? browser.newPage(settings) : browser.newContext(settings);
   if (browser.browserType() !== chromium) throw Error('Request policies require Chromium redirect interception');
   const policy = requestPolicy(rules, settings.baseURL);
+  guardedBrowser ??= await launchBrowser(chromium, await guardedLaunchOptions());
   settings.serviceWorkers = 'block';
   // The native shortcut awaits its private context's shutdown on page.close().
   // A detached close listener races the next command and driver teardown.
-  const owner = singlePage ? await browser.newPage(settings) : await browser.newContext(settings);
+  const owner = singlePage ? await guardedBrowser.newPage(settings) : await guardedBrowser.newContext(settings);
   const context = singlePage ? owner.context() : owner;
   policies.set(context, policy);
   try {
@@ -164,7 +200,7 @@ async function guardFirstPage(page, policy) {
     const session = await context.newCDPSession(page);
     const { targetInfo } = await session.send('Target.getTargetInfo');
     if (!monitor) {
-      const root = await browser.newBrowserCDPSession();
+      const root = await guardedBrowser.newBrowserCDPSession();
       listenForReplies(root);
       await guardRequests(root);
       await watchChildren(root, [{ type: 'page' }]);
@@ -450,8 +486,8 @@ async function dispatch({ id, steps = [], method, args = [] }) {
     const [engine, options, eventCapacity] = args;
     timeout = options.timeout;
     capacity = eventCapacity;
-    browser = await engines.get(engine).launch(options);
-    if (stopping) await browser.close();
+    launchOptions = options;
+    browser = await launchBrowser(engines.get(engine), options);
     objects.set(0, browser);
     return {};
   }
@@ -623,16 +659,21 @@ process.stdin.on('data', chunk => {
   }
   partial += chunk.slice(start);
 });
+
+async function closeBrowser(instance) {
+  if (!instance) return;
+  try {
+    await Promise.all(instance.contexts().map(context => context.close()));
+  } finally {
+    await instance.close();
+  }
+}
+
 // EOF must still interrupt a command whose Playwright operation is pending.
 process.stdin.once('end', async () => {
   stopping = true;
-  if (!browser) return;
   try {
-    try {
-      await Promise.all(browser.contexts().map(context => context.close()));
-    } finally {
-      await browser.close();
-    }
+    await Promise.all([closeBrowser(browser), closeBrowser(guardedBrowser)]);
   } catch {
     process.exitCode = 1;
   }

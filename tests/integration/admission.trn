@@ -425,6 +425,58 @@ private async function expect-block; tab page, url string
         _ = await tab.evaluate; 'new Promise(resolve => setTimeout(() => resolve(true), 20))'
     fail; 'No blocked request for ' + url
 
+async function test-speculation-rules-are-disabled-only-in-guarded-contexts;
+    driver = await launch; (settings;)
+    try
+        site = await listen-tcp; '127.0.0.1:0'
+        sink = await listen-tcp; '127.0.0.1:0'
+        address = site.local-address
+        other = sink.local-address
+        origin = 'http://' + address
+        foreign = 'http://' + other
+        policy = instance request-policy; {
+            origin = origin
+            blocked-paths = (list; '/queue')
+        }
+        tab = await driver.new-page; (instance context-options; { network = move policy })
+        # Parser-inserted prefetch and dynamically inserted prerender rules.
+        # Even the permitted first hop must wait for a real navigation.
+        html = '<script type="speculationrules">{"prefetch":[{"eagerness":"immediate","urls":["/queue/prefetch","' + foreign + '/prefetch","/next"]}]}</script>'
+        await tab.fulfill-route; origin + '/', move html
+        _ = await tab.goto; origin + '/'
+        insert = >>
+            other => {
+              const rules = document.createElement('script');
+              rules.type = 'speculationrules';
+              rules.textContent = JSON.stringify({prerender: [{
+                eagerness: 'immediate', urls: ['/queue/prerender', other + '/prerender', '/later']
+              }]});
+              document.head.append(rules);
+              return null;
+            }
+        _ = await tab.evaluate; insert, (make-document-string; foreign)
+        # Wait for an actual unguarded prefetch, not a timer. Any earlier
+        # speculative connection to this listener would fail the path check.
+        plain = await driver.new-page;
+        await plain.fulfill-route; origin + '/', '<script type="speculationrules">{"prefetch":[{"eagerness":"immediate","urls":["/control"]}]}</script>'
+        _ = await plain.goto; origin + '/'
+        await exchange; site, '/control', "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+        await plain.close;
+        context = tab.context;
+        blocked = await context.blocked-requests;
+        assert; (blocked.complete;)
+        assert-equal-int; blocked.events.length, 0
+        await tab.fulfill-route; origin + '/next', '<title>Visited</title>'
+        _ = await tab.goto; origin + '/next'
+        assert-equal-string; (await tab.title;), 'Visited'
+        await tab.close;
+        await end-requests; address
+        await end-requests; other
+        await expect-end; move site
+        await expect-end; move sink
+    finally
+        await driver.close;
+
 async function test-guarded-keepalive-redirects-after-page-close;
     driver = await launch; (settings;)
     try
