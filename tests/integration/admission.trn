@@ -9,21 +9,75 @@ from /streaky/playwright import launch, context-options, page, playwright-error,
 
 # Each fixture response belongs to a particular expected request. No other
 # path can get a successful response by arriving in its place.
-private async function exchange; listener ref tcp-listener, path string, response string
+private async function exchange; listener ref tcp-listener, path string, response string, body string = ''
     accepted = await listener.accept;
     deny; accepted.failed
     stream = move accepted.value
     request = ''
-    while not (request.contains; "\r\n\r\n")
+    while not (request.contains; "\r\n\r\n" + body)
         chunk = await stream.read-async; 8192
         if chunk.failed or chunk.end or request.bytes.length > 32768
             fail; 'Incomplete fixture request'
         request = request + (chunk.data.decode; utf8)
-    assert; (request.contains.start; 'GET ' + path + ' HTTP/1.1')
+    method = 'GET'
+    if body != ''
+        method = 'POST'
+    assert; (request.contains.start; method + ' ' + path + ' HTTP/1.1')
     reply = 'HTTP/1.1 ' + response
     sent = await stream.write-all-async; (reply.encode; utf8)
     deny; sent.failed
     stream.close;
+
+# The same script runs in a page and in a dedicated worker. Test actual
+# transport failure: unreadable CORS replies alone do not prove confinement.
+private function cors-probe string;
+    script = >>
+        async function probe(foreign) {
+          const rejected = request => request.then(() => false, () => true);
+          const local = await fetch('/queue/mock').then(r => r.text());
+          const fetchFailed = await rejected(fetch('/fetch'));
+          const xhrFailed = await new Promise(resolve => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '/xhr');
+            xhr.onerror = () => resolve(true);
+            xhr.onload = () => resolve(false);
+            xhr.send();
+          });
+          const postFailed = await rejected(fetch('/post', {method:'POST', body:'private'}));
+          try { new WebSocketStream(foreign.replace('http:', 'ws:') + '/stream'); }
+          catch (error) { return [local, fetchFailed, xhrFailed, postFailed, error.name]; }
+          return [local, fetchFailed, xhrFailed, postFailed, 'sent'];
+        }
+    return move script
+
+private async function serve-cors; listener ref tcp-listener, foreign string
+    redirect = "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign
+    await exchange; listener, '/fetch', redirect + "/fetch\r\n\r\n"
+    await exchange; listener, '/xhr', redirect + "/xhr\r\n\r\n"
+    await exchange; listener, '/post', "307 Temporary Redirect\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign + "/post\r\n\r\n", 'private'
+
+private async function check-cors; tab page, foreign string, worker bool
+    source = 'async other => { ' + (cors-probe;) + '; return probe(other); }'
+    if worker
+        source = >>
+            other => new Promise((resolve, reject) => {
+              const worker = new Worker('/cors.js');
+              worker.onmessage = e => resolve(e.data);
+              worker.onerror = e => reject(Error(e.message));
+              worker.postMessage(other);
+            })
+    # A static first-hop reply needs no network access, even on a blocked path.
+    context = tab.context;
+    await context.fulfill-route; '**/queue/mock', 'local'
+    results = await tab.evaluate; source, (make-document-string; foreign)
+    assert-equal-string; results.encoded, '["local",true,true,true,"ReferenceError"]'
+    batch = await context.blocked-requests;
+    assert; (batch.complete;)
+    assert-equal-int; batch.events.length, 3
+    assert-equal-string; batch.events[0].url, foreign + '/fetch'
+    assert-equal-string; batch.events[1].url, foreign + '/xhr'
+    assert-equal-string; batch.events[2].url, foreign + '/post'
+    assert-equal-string; batch.events[2].method, 'POST'
 
 private async function serve-guard; listener tcp-listener, foreign string
     ok = "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Home</title>"
@@ -33,6 +87,7 @@ private async function serve-guard; listener tcp-listener, foreign string
     await exchange; listener, '/jump', redirect + "/hop\r\n\r\n"
     await exchange; listener, '/hop', redirect + foreign + "/leak\r\n\r\n"
     await exchange; listener, '/api', redirect + foreign + "/secret\r\n\r\n"
+    await serve-cors; listener, foreign
     await expect-end; move listener
 
 private async function check-guard; tab page, origin string, foreign string
@@ -74,6 +129,7 @@ private async function check-guard; tab page, origin string, foreign string
     assert-equal-string; blocked.events[15].text, 'api'
     assert-equal-string; blocked.events[15].method, 'POST'
     assert-equal-int; (await context.blocked-requests;).events.length, 0
+    await check-cors; tab, foreign, false
 
 async function test-admission-precedes-browser-and-direct-dispatch;
     driver = await launch; (settings;)
@@ -371,6 +427,9 @@ private async function serve-workers; listener tcp-listener, foreign string
         }
     await exchange; listener, '/worker.js', "200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\n" + script
     await exchange; listener, '/jump', "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign + "/redirect\r\n\r\n"
+    handler = ' onmessage = async e => postMessage(await probe(e.data));'
+    await exchange; listener, '/cors.js', "200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\n" + (cors-probe;) + handler
+    await serve-cors; listener, foreign
     await expect-end; move listener
 
 private async function check-workers; tab page, address string, other string
@@ -402,6 +461,7 @@ private async function check-workers; tab page, address string, other string
     assert-equal-string; batch.events[1].url, 'ws://' + other + '/socket'
     assert-equal-string; batch.events[2].url, foreign + '/worker'
     assert-equal-string; batch.events[3].url, foreign + '/redirect'
+    await check-cors; tab, foreign, true
 
 private async function guard-targets; popups bool
     driver = await launch; (settings;)

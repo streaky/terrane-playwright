@@ -100,7 +100,7 @@ function requestPolicy({ origin, paths, images }, baseURL) {
     throw Error('Expected an absolute HTTP(S) image directory ending in /');
   const blocked = eventBuffer();
   return {
-    baseURL, blocked,
+    baseURL, blocked, firstHops: new Map(),
     admit(url, method, type) {
       const path = policyPath(url.pathname);
       if (web(url) && path !== undefined) {
@@ -127,10 +127,14 @@ async function openContext(options, singlePage) {
   const context = singlePage ? owner.context() : owner;
   policies.set(context, policy);
   try {
-    // Shared workers have their own network stack outside page routing.
-    const disableSharedWorkers = () => { delete globalThis.SharedWorker; };
-    await context.addInitScript(disableSharedWorkers);
-    if (singlePage) await owner.evaluate(disableSharedWorkers);
+    // Neither shared-worker traffic nor streaming socket handshakes go
+    // through Playwright's page routes.
+    const disableUnroutedAPIs = () => {
+      delete globalThis.SharedWorker;
+      delete globalThis.WebSocketStream;
+    };
+    await context.addInitScript(disableUnroutedAPIs);
+    if (singlePage) await owner.evaluate(disableUnroutedAPIs);
     // A predicate, not a string glob: unroute("**/*") cannot remove the guard.
     await context.route(() => true, route => {
       const r = route.request();
@@ -241,6 +245,7 @@ async function watchChildren(parent, filter, owner) {
 function guardWorkerSockets() {
   const report = globalThis.__terraneBlockedSocket;
   delete globalThis.__terraneBlockedSocket;
+  delete globalThis.WebSocketStream;
   globalThis.WebSocket = class WebSocket {
     constructor(input) {
       const url = new URL(input, location.href);
@@ -263,12 +268,36 @@ async function guardTarget(session, type, policy) {
     await session.send('Runtime.addBinding', { name });
     const reply = await session.send('Runtime.evaluate', { expression: `(${guardWorkerSockets})()` });
     if (reply.exceptionDetails) throw Error('Could not install the worker WebSocket guard');
-    return;
+  } else {
+    await guardRequests(session, policy);
   }
-  // Playwright's route chain checks the first hop; Fetch sees each redirect.
-  session.on('Fetch.requestPaused', async ({ requestId, redirectedRequestId, request, resourceType }) => {
+
+  // Worker Network events and their parent's Fetch pauses arrive on
+  // different sessions. Share the first-hop markers only within this policy.
+  const { firstHops } = policy;
+  const forget = ({ requestId }) => firstHops.delete(requestId);
+  session.on('Network.requestWillBeSent', ({ requestId, request, redirectResponse }) => {
+    if (redirectResponse) firstHops.delete(requestId);
+    else if (/^https?:/.test(request.url)) firstHops.set(requestId, request.url);
+  });
+  session.on('Network.loadingFinished', forget);
+  session.on('Network.loadingFailed', forget);
+  // A paused popup may not acknowledge Network.enable until it resumes.
+  // Fetch is already armed; without a marker it checks the policy itself.
+  session.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 })
+    .catch(error => guardFailure(policy, error));
+}
+
+async function guardRequests(session, policy) {
+  // Only a confirmed first hop can defer to Playwright's hold/static routes
+  // and context policy. A cross-origin CORS redirect can start a fresh Fetch
+  // interception without redirectedRequestId. Consume the marker only once.
+  const { firstHops } = policy;
+  session.on('Fetch.requestPaused', async ({ requestId, networkId, redirectedRequestId, request, resourceType }) => {
     try {
-      const allow = !redirectedRequestId || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
+      const first = !redirectedRequestId && firstHops.get(networkId) === request.url;
+      firstHops.delete(networkId);
+      const allow = first || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
       if (allow) await session.send('Fetch.continueRequest', { requestId });
       else await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
     } catch (error) {

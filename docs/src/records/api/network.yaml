@@ -95,17 +95,20 @@ documentation:
             URL ending in `/`. Only browser image GETs under that directory
             on the specified other origin qualify, not scripts or API reads.
 
-            Chromium checks HTTP destinations before dispatch, including
-            redirects on the first navigation of a popup. This applies even
-            when the test never requests a handle to that popup. Other
-            engines reject this option.
+            Chromium checks HTTP destinations before dispatch. This includes
+            cross-origin redirects from `fetch` and `XMLHttpRequest`, even
+            when the browser would prevent the script from reading the reply.
+            The first navigation of a popup is also checked, even when the
+            test never requests a handle to it. Other engines reject this option.
 
             Service worker registration is blocked. `SharedWorker` is
             unavailable in guarded windows because shared workers do not use
-            the page's routes. Feature detection and attempts to use a missing
-            constructor do not produce network events. Dedicated workers can
-            still fetch allowed resources. WebSockets are blocked even in
-            dedicated workers, where the constructor throws `SecurityError`.
+            the page's routes. `WebSocketStream` is unavailable in both
+            guarded windows and dedicated workers. Feature detection and
+            attempts to use a missing constructor do not produce network
+            events. Dedicated workers can still fetch allowed resources.
+            Ordinary `WebSocket` attempts are blocked and recorded, including
+            in dedicated workers, where the constructor throws `SecurityError`.
             This test aid is not an OS network sandbox. It does not restrict
             other browser sessions or processes.
 
