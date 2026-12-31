@@ -100,7 +100,7 @@ function requestPolicy({ origin, paths, images }, baseURL) {
     throw Error('Expected an absolute HTTP(S) image directory ending in /');
   const blocked = eventBuffer();
   return {
-    baseURL, blocked, firstHops: new Map(),
+    baseURL, blocked, frames: [],
     admit(url, method, type) {
       const path = policyPath(url.pathname);
       if (web(url) && path !== undefined) {
@@ -155,6 +155,7 @@ async function openContext(options, singlePage) {
 // observed by the caller. Pause new page targets at the browser, then workers
 // and out-of-process frames at their parent, before any application code runs.
 const guardedContexts = new Map();
+const guardedFrames = new Map();
 let monitor;
 
 async function guardFirstPage(page, policy) {
@@ -165,12 +166,18 @@ async function guardFirstPage(page, policy) {
     if (!monitor) {
       const root = await browser.newBrowserCDPSession();
       listenForReplies(root);
+      await guardRequests(root);
       await watchChildren(root, [{ type: 'page' }]);
       monitor = root;
     }
     policy.context = context;
     guardedContexts.set(targetInfo.browserContextId, policy);
-    context.once('close', () => guardedContexts.delete(targetInfo.browserContextId));
+    context.once('close', () => {
+      guardedContexts.delete(targetInfo.browserContextId);
+      // Keepalive requests can still redirect after their page disappears.
+      for (const id of policy.frames) guardedFrames.delete(id);
+      policy.frames = null;
+    });
     await guardTarget(session, 'page', policy);
   } catch (error) {
     await context.close();
@@ -271,35 +278,29 @@ async function guardTarget(session, type, policy) {
   } else {
     await guardRequests(session, policy);
   }
-
-  // Worker Network events and their parent's Fetch pauses arrive on
-  // different sessions. Share the first-hop markers only within this policy.
-  const { firstHops } = policy;
-  const forget = ({ requestId }) => firstHops.delete(requestId);
-  session.on('Network.requestWillBeSent', ({ requestId, request, redirectResponse }) => {
-    if (redirectResponse) firstHops.delete(requestId);
-    else if (/^https?:/.test(request.url)) firstHops.set(requestId, request.url);
-  });
-  session.on('Network.loadingFinished', forget);
-  session.on('Network.loadingFailed', forget);
-  // A paused popup may not acknowledge Network.enable until it resumes.
-  // Fetch is already armed; without a marker it checks the policy itself.
-  session.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 })
-    .catch(error => guardFailure(policy, error));
 }
 
-async function guardRequests(session, policy) {
-  // Only a confirmed first hop can defer to Playwright's hold/static routes
-  // and context policy. A cross-origin CORS redirect can start a fresh Fetch
-  // interception without redirectedRequestId. Consume the marker only once.
-  const { firstHops } = policy;
-  session.on('Fetch.requestPaused', async ({ requestId, networkId, redirectedRequestId, request, resourceType }) => {
+// Target interception identifies the owning context, but can precede
+// Playwright's static replies and holds. Browser interception runs after
+// those routes and survives target teardown. Check every outbound hop there:
+// a CORS redirect can omit redirectedRequestId, and Network events can come
+// after Fetch pauses. No request IDs or event ordering heuristics are needed.
+async function guardRequests(session, owner) {
+  session.on('Fetch.requestPaused', async ({ requestId, frameId, redirectedRequestId, request, resourceType }) => {
+    const policy = owner ?? guardedFrames.get(frameId);
     try {
-      const first = !redirectedRequestId && firstHops.get(networkId) === request.url;
-      firstHops.delete(networkId);
-      const allow = first || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
-      if (allow) await session.send('Fetch.continueRequest', { requestId });
-      else await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      if (owner?.frames && !guardedFrames.has(frameId)) {
+        owner.frames.push(frameId);
+        guardedFrames.set(frameId, owner);
+      }
+      // An explicit redirect cannot be a route's first hop. Refuse it
+      // immediately: Playwright can stall beacon redirects until page close.
+      const check = !owner || redirectedRequestId;
+      if (check && policy && !policy.admit(new URL(request.url), request.method, resourceType.toLowerCase())) {
+        await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+        return;
+      }
+      await session.send('Fetch.continueRequest', { requestId });
     } catch (error) {
       await guardFailure(policy, error);
     }

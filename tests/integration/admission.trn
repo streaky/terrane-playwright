@@ -3,13 +3,13 @@ namespace tests/playwright
 from /core/collections import list, range
 from /core/documents import make-document-string
 from /core/encodings import utf8
-from /core/networking import listen-tcp, tcp-listener
+from /core/networking import listen-tcp, tcp-listener, tcp-stream
 from /core/testing import assert, deny, assert-equal-int, assert-equal-string, fail
 from /streaky/playwright import launch, context-options, page, playwright-error, request-options, request-policy
 
 # Each fixture response belongs to a particular expected request. No other
 # path can get a successful response by arriving in its place.
-private async function exchange; listener ref tcp-listener, path string, response string, body string = ''
+private async function receive-request tcp-stream; listener ref tcp-listener, path string, body string
     accepted = await listener.accept;
     deny; accepted.failed
     stream = move accepted.value
@@ -23,10 +23,17 @@ private async function exchange; listener ref tcp-listener, path string, respons
     if body != ''
         method = 'POST'
     assert; (request.contains.start; method + ' ' + path + ' HTTP/1.1')
+    return move stream
+
+private async function send-response; stream tcp-stream, response string
     reply = 'HTTP/1.1 ' + response
     sent = await stream.write-all-async; (reply.encode; utf8)
     deny; sent.failed
     stream.close;
+
+private async function exchange; listener ref tcp-listener, path string, response string, body string = ''
+    stream = await receive-request; listener, path, body
+    await send-response; move stream, response
 
 # The same script runs in a page and in a dedicated worker. Test actual
 # transport failure: unreadable CORS replies alone do not prove confinement.
@@ -90,6 +97,32 @@ private async function serve-guard; listener tcp-listener, foreign string
     await serve-cors; listener, foreign
     await expect-end; move listener
 
+# Start both kinds of static request alongside a hold. A no-cors reply is
+# opaque, so the foreign listener independently proves it was served locally.
+private async function check-concurrent-routes; tab page, foreign string
+    context = tab.context;
+    await context.fulfill-route; '**/queue/local/**', 'local'
+    await context.fulfill-route; foreign + '/mock/**', 'remote'
+    await tab.hold-next; '**/queue/held'
+    burst = >>
+        async other => {
+          const requests = Array.from({length: 20}, (_, i) => Promise.all([
+            fetch('/queue/local/' + i).then(r => r.text()),
+            fetch(other + '/mock/' + i, {mode:'no-cors'}).then(r => r.type)
+          ]));
+          fetch('/queue/held').catch(() => {});
+          return (await Promise.all(requests)).every(([body, type]) => body === 'local' && type === 'opaque');
+        }
+    served = await tab.evaluate; burst, (make-document-string; foreign)
+    assert-equal-string; served.scalar, 'true'
+    id = await tab.wait-for-held;
+    pending = await context.blocked-requests;
+    assert; (pending.complete;) and pending.events.length == 0
+    await tab.release-held; id, expect-failure = true
+    blocked = await context.blocked-requests;
+    assert; (blocked.complete;) and blocked.events.length == 1
+    assert; (blocked.events[0].url.contains.end; '/queue/held')
+
 private async function check-guard; tab page, origin string, foreign string
     _ = await tab.goto; '/'
     assert-equal-string; (await tab.title;), 'Home'
@@ -97,6 +130,7 @@ private async function check-guard; tab page, origin string, foreign string
     # not a string prefix. A foreign redirect must not reach its target.
     context = tab.context;
     await context.unroute; '**/*'
+    await check-concurrent-routes; tab, foreign
     safe = await tab.evaluate; 'fetch("/queue-info").then(r => r.status)'
     assert-equal-string; safe.scalar, '200'
     for path in (list; '/queue?which=1', '/queue/item', '/%71ueue', foreign + '/leak', '/jump', origin + '//queue', '/%2Fqueue/item', '/a%20b', '/a b/item', '/x//y', '/bad%')
@@ -390,6 +424,48 @@ private async function expect-block; tab page, url string
         # The test clock can be virtual; yield on the actual browser clock.
         _ = await tab.evaluate; 'new Promise(resolve => setTimeout(() => resolve(true), 20))'
     fail; 'No blocked request for ' + url
+
+async function test-guarded-keepalive-redirects-after-page-close;
+    driver = await launch; (settings;)
+    try
+        site = await listen-tcp; '127.0.0.1:0'
+        sink = await listen-tcp; '127.0.0.1:0'
+        other = sink.local-address
+        origin = 'http://' + site.local-address
+        foreign = 'http://' + other
+        policy = instance request-policy; { origin = origin }
+        context = await driver.new-context; (instance context-options; { network = move policy })
+        tab = await context.new-page;
+        await tab.fulfill-route; origin + '/', '<title>Pending</title>'
+        _ = await tab.goto; origin + '/'
+        # A live beacon must report the refusal without waiting for teardown.
+        live = await tab.evaluate; "navigator.sendBeacon('/live', 'private')"
+        assert-equal-string; live.scalar, 'true'
+        await exchange; site, '/live', "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign + "/live\r\n\r\n", 'private'
+        await expect-block; tab, foreign + '/live'
+        start = >>
+            (() => {
+              fetch('/pending', {keepalive:true, method:'POST', body:'private'}).catch(() => {});
+              return navigator.sendBeacon('/pending', 'private');
+            })()
+        queued = await tab.evaluate; start
+        assert-equal-string; queued.scalar, 'true'
+        # Don't race a timer: both bodies must arrive before the initiating
+        # page closes, and neither redirect can be sent until after it closes.
+        first = await receive-request; site, '/pending', 'private'
+        second = await receive-request; site, '/pending', 'private'
+        await tab.close;
+        redirect = "307 Temporary Redirect\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign
+        await send-response; move first, redirect + "/one\r\n\r\n"
+        observer = await context.new-page;
+        await expect-block; observer, foreign + '/one'
+        await send-response; move second, redirect + "/two\r\n\r\n"
+        await expect-block; observer, foreign + '/two'
+        await context.close;
+        await end-requests; other
+        await expect-end; move sink
+    finally
+        await driver.close;
 
 private async function check-popups; tab page, origin string, foreign string
     _ = await tab.goto; '/'

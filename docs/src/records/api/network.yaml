@@ -95,11 +95,22 @@ documentation:
             URL ending in `/`. Only browser image GETs under that directory
             on the specified other origin qualify, not scripts or API reads.
 
-            Chromium checks HTTP destinations before dispatch. This includes
-            cross-origin redirects from `fetch` and `XMLHttpRequest`, even
-            when the browser would prevent the script from reading the reply.
-            The first navigation of a popup is also checked, even when the
-            test never requests a handle to it. Other engines reject this option.
+            Static replies and request holds run before the policy, even
+            when requests overlap. A route can return a local reply for a
+            forbidden destination without sending traffic or recording a block.
+            Releasing a hold still subjects the request to the policy.
+
+            Chromium checks each outgoing HTTP destination, including the
+            first navigation of an unclaimed popup and cross-origin redirects
+            from `fetch` and `XMLHttpRequest`. While the context remains open,
+            the policy still checks redirects from `fetch` with `keepalive`
+            and `navigator.sendBeacon` after the originating page closes.
+            Read `blocked-requests` on the context, not the closed page.
+            Other engines reject this option.
+
+            A permitted beacon redirect can remain pending until the page
+            closes. If a test needs to prove delivery, check the receiving
+            listener. An empty blocked batch does not confirm delivery.
 
             Service worker registration is blocked. `SharedWorker` is
             unavailable in guarded windows because shared workers do not use
