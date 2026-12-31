@@ -1,0 +1,40 @@
+namespace streaky/playwright
+
+from /core/collections import map
+from /core/documents import make-document-string
+from /core/testing import assert, fail
+
+private function reject-multipart-options; options request-options
+    try
+        _ = request-parameters; 'POST', move options
+        fail; 'Conflicting multipart options were accepted'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'only one')
+
+function test-multipart-body-conflicts-are-rejected-before-dispatch;
+    data = instance request-options; {
+        multipart = (instance multipart-form;)
+        data = 'other'
+    }
+    reject-multipart-options; move data
+    json = instance request-options; {
+        multipart = (instance multipart-form;)
+        json = (make-document-string; 'other')
+    }
+    reject-multipart-options; move json
+    fields map of string, string = map;
+    fields.set; 'name', 'other'
+    form = instance request-options; {
+        multipart = (instance multipart-form;)
+        form = move fields
+    }
+    reject-multipart-options; move form
+
+function test-multipart-rejects-case-insensitive-content-type;
+    options = instance request-options; { multipart = (instance multipart-form;) }
+    options.headers.set; 'content-TYPE', 'multipart/form-data'
+    try
+        _ = request-parameters; 'POST', move options
+        fail; 'Multipart accepted a manually supplied content type'
+    catch playwright-error as problem
+        assert; ((problem.message.lower;).contains; 'content-type')

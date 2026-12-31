@@ -162,6 +162,9 @@ documentation:
             - field: base-url string|none
               default: none
               meaning: Base for relative navigation and API client URLs. Use an absolute URL when absent.
+            - field: network request-policy|none
+              default: none
+              meaning: Restrict Chromium browser and API traffic to a specified origin with path exclusions.
             - field: width int
               default: '1280'
               meaning: Initial viewport width in CSS pixels, a positive 32-bit integer.
@@ -195,7 +198,8 @@ documentation:
             instance sends its concrete defaults and any present optional
             fields. `document-value` comes from `/core/documents`. A base URL
             is not a network restriction: a leading slash replaces its path,
-            and a fully qualified URL can target another origin.
+            and a fully qualified URL can target another origin. For a guarded
+            session, set [[playwright.api.network#policy|a request policy]].
     - id: context
       title: browser-context
       blocks:
@@ -208,6 +212,7 @@ documentation:
             async function new-page page;
             async function cookies document-value;
             async function clear-cookies;
+            async function blocked-requests event-batch;
             async function storage-state document-value;
             async function start-tracing; screenshots bool = true, snapshots bool = true, sources bool = false
             async function stop-tracing; path string

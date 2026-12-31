@@ -1,0 +1,287 @@
+namespace tests/playwright
+
+from /core/collections import list
+from /core/documents import make-document-string
+from /core/encodings import utf8
+from /core/networking import listen-tcp, tcp-listener
+from /core/testing import assert, deny, assert-equal-int, assert-equal-string, fail
+from /streaky/playwright import launch, context-options, page, playwright-error, request-options, request-policy
+
+# Each fixture response belongs to a particular expected request. No other
+# path can get a successful response by arriving in its place.
+private async function exchange; listener ref tcp-listener, path string, response string
+    accepted = await listener.accept;
+    deny; accepted.failed
+    stream = move accepted.value
+    request = ''
+    while not (request.contains; "\r\n\r\n")
+        chunk = await stream.read-async; 8192
+        if chunk.failed or chunk.end or request.bytes.length > 32768
+            fail; 'Incomplete fixture request'
+        request = request + (chunk.data.decode; utf8)
+    assert; (request.contains.start; 'GET ' + path + ' HTTP/1.1')
+    reply = 'HTTP/1.1 ' + response
+    sent = await stream.write-all-async; (reply.encode; utf8)
+    deny; sent.failed
+    stream.close;
+
+private async function serve-guard; listener tcp-listener, foreign string
+    ok = "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Home</title>"
+    await exchange; listener, '/', ok
+    await exchange; listener, '/queue-info', ok
+    redirect = "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: "
+    await exchange; listener, '/jump', redirect + "/hop\r\n\r\n"
+    await exchange; listener, '/hop', redirect + foreign + "/leak\r\n\r\n"
+    await exchange; listener, '/api', redirect + foreign + "/secret\r\n\r\n"
+    await expect-end; move listener
+
+private async function check-guard; tab page, origin string, foreign string
+    _ = await tab.goto; '/'
+    assert-equal-string; (await tab.title;), 'Home'
+    # Removing a glob must not remove the policy. Match a path segment,
+    # not a string prefix. A foreign redirect must not reach its target.
+    context = tab.context;
+    await context.unroute; '**/*'
+    safe = await tab.evaluate; 'fetch("/queue-info").then(r => r.status)'
+    assert-equal-string; safe.scalar, '200'
+    for path in (list; '/queue?which=1', '/queue/item', '/%71ueue', foreign + '/leak', '/jump')
+        denied = await tab.evaluate; 'url => fetch(url,{mode:"no-cors"}).then(()=>false,()=>true)', (make-document-string; path)
+        assert-equal-string; denied.scalar, 'true'
+    api = context.request;
+    redirect = await api.get; '/api'
+    assert-equal-int; redirect.status, 302
+    assert-equal-string; (redirect.header-values; 'location')[0], foreign + '/secret'
+    try
+        _ = await api.get; '/api', (instance request-options; { max-redirects = 2 })
+        fail; 'The client followed an unchecked redirect'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'redirects')
+    client = tab.request;
+    for url in (list; '/queue', foreign + '/direct')
+        try
+            _ = await client.post; url, (instance request-options; { data = 'private' })
+            fail; 'The direct API client sent a forbidden write'
+        catch playwright-error as problem
+            assert; (problem.message.contains; 'blocked')
+    blocked = await context.blocked-requests;
+    assert; (blocked.complete;)
+    assert-equal-int; blocked.events.length, 7
+    assert-equal-string; blocked.events[0].url, origin + '/queue?which=1'
+    assert-equal-string; blocked.events[3].url, foreign + '/leak'
+    assert-equal-string; blocked.events[4].url, foreign + '/leak'
+    assert-equal-string; blocked.events[6].text, 'api'
+    assert-equal-string; blocked.events[6].method, 'POST'
+    assert-equal-int; (await context.blocked-requests;).events.length, 0
+
+async function test-admission-precedes-browser-and-direct-dispatch;
+    driver = await launch; (settings;)
+    try
+        site = await listen-tcp; '127.0.0.1:0'
+        sink = await listen-tcp; '127.0.0.1:0'
+        address = site.local-address
+        other = sink.local-address
+        origin = 'http://' + address
+        foreign = 'http://' + other
+        policy = instance request-policy; {
+            origin = origin
+            blocked-paths = (list; '/queue')
+        }
+        context = await driver.new-context; (instance context-options; {
+            base-url = origin
+            network = move policy
+        })
+        tab = await context.new-page;
+        scope = task-scope;
+        allowed = scope.spawn; (serve-guard; move site, foreign)
+        forbidden = scope.spawn; (expect-end; move sink)
+        try
+            await check-guard; tab, origin, foreign
+            await context.close;
+            await end-requests; address
+            await end-requests; other
+            local-result = await scope.join; move allowed
+            foreign-result = await scope.join; move forbidden
+            assert; local-result.completed and local-result.error == none
+            assert; foreign-result.completed and foreign-result.error == none
+        finally
+            scope.cancel;
+    finally
+        await driver.close;
+
+private async function serve-picture; listener tcp-listener
+    await exchange; listener, '/images/icon.svg', "200 OK\r\nContent-Type: image/svg+xml\r\nConnection: close\r\n\r\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"4\"/>"
+    await expect-end; move listener
+
+async function test-foreign-directory-allows-only-opted-in-images;
+    driver = await launch; (settings;)
+    try
+        listener = await listen-tcp; '127.0.0.1:0'
+        address = listener.local-address
+        foreign = 'http://' + address
+        policy = instance request-policy; {
+            origin = 'http://127.0.0.1:1'
+            image-directory = foreign + '/images/'
+        }
+        tab = await driver.new-page; (instance context-options; { network = move policy })
+        scope = task-scope;
+        server = scope.spawn; (serve-picture; move listener)
+        try
+            html = '<img src="' + foreign + '/images/icon.svg"><img src="' + foreign + '/images-private/icon.svg">'
+            await tab.set-content; move html
+            result = await tab.evaluate; 'Array.from(document.images, i => i.naturalWidth)'
+            assert-equal-string; result.encoded, '[8,0]'
+            denied = await tab.evaluate; 'url => fetch(url,{mode:"no-cors"}).then(()=>false,()=>true)', (make-document-string; foreign + '/images/icon.svg')
+            assert-equal-string; denied.scalar, 'true'
+            context = tab.context;
+            api = context.request;
+            try
+                _ = await api.get; foreign + '/images/icon.svg'
+                fail; 'Image permission leaked to the direct client'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'blocked')
+            blocked = await context.blocked-requests;
+            assert; (blocked.complete;)
+            assert-equal-int; blocked.events.length, 3
+            await tab.close;
+            try
+                _ = await context.cookies;
+                fail; 'Closing a private page left its guarded cookie jar open'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'closed')
+            await end-requests; address
+            result-server = await scope.join; move server
+            assert; result-server.completed and result-server.error == none
+        finally
+            scope.cancel;
+    finally
+        await driver.close;
+
+private async function serve-polls; listener tcp-listener, guarded bool
+    html = >>
+        <input value="old"><button>Check</button><output></output>
+        <button id="queue">Queue</button>
+        <script>
+        const field = document.querySelector('input'), result = document.querySelector('output');
+        let pending;
+        field.oninput = () => { pending.abort(); result.textContent = ''; };
+        document.querySelector('button').onclick = () => {
+          const current = pending = new AbortController();
+          fetch('/status', {signal: current.signal}).then(r => r.text())
+            .then(text => result.textContent = text).catch(e => { if (!current.signal.aborted) throw e; });
+        };
+        document.querySelector('#queue').onclick = () => {
+          fetch('/queue').then(() => result.textContent = 'sent', () => result.textContent = 'blocked');
+        };
+        </script>
+    await exchange; listener, '/', "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n" + html
+    if guarded
+        await exchange; listener, '/status', "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Other tab</title>"
+    await exchange; listener, '/status', "200 OK\r\nConnection: close\r\n\r\ncurrent"
+    await exchange; listener, '/status', "200 OK\r\nConnection: close\r\n\r\nreleased"
+    await expect-end; move listener
+
+private async function interrupt-poll; tab page, peer page|none, origin string
+    button = tab.get-by-text; 'Check'
+    field = tab.locator; 'input'
+    await tab.hold-next; '**/status'
+    if peer != none
+        _ = await peer.goto; origin + '/status'
+        assert-equal-string; (await peer.title;), 'Other tab'
+    await button.click;
+    first = await tab.wait-for-held;
+    assert; first > 0
+    try
+        await tab.release-held; first + 1
+        fail; 'Wrong request identity released another request'
+    catch playwright-error as problem
+        assert; (problem.message.contains; 'matching')
+    await field.fill; 'new'
+    await button.click;
+    current = tab.get-by-text; 'current'
+    await current.wait-for;
+    await tab.release-held; first, expect-failure = true
+    assert-equal-string; (await current.inner-text;), 'current'
+    batch = await tab.events;
+    assert; (batch.complete;)
+    failed = false
+    another = false
+    for event in batch.events
+        if (event.url.contains.end; '/status') and event.kind == 'requestfailed'
+            assert-equal-int; event.request-id, first
+            failed = true
+        if (event.url.contains.end; '/status') and event.kind == 'response'
+            assert; event.request-id > 0 and event.request-id != first
+            another = true
+    assert; failed and another
+
+private async function exercise-polls; guarded bool
+    driver = await launch; (settings;)
+    try
+        listener = await listen-tcp; '127.0.0.1:0'
+        address = listener.local-address
+        origin = 'http://' + address
+        options = instance context-options;
+        if guarded
+            options.network = instance request-policy; {
+                origin = origin
+                blocked-paths = (list; '/queue')
+            }
+        context = await driver.new-context; move options
+        peer page|none = none
+        if guarded
+            peer = await context.new-page;
+        tab = await context.new-page;
+        scope = task-scope;
+        server = scope.spawn; (serve-polls; move listener, guarded)
+        try
+            _ = await tab.goto; origin + '/'
+            await interrupt-poll; tab, move peer, origin
+            await tab.hold-next; '**/status'
+            try
+                _ = await tab.wait-for-held; 80
+                fail; 'An untriggered hold succeeded'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'Timeout')
+            button = tab.get-by-text; 'Check'
+            await tab.hold-next; '**/status'
+            await button.click;
+            id = await tab.wait-for-held;
+            await tab.release-held; id
+            released = tab.get-by-text; 'released'
+            await released.wait-for;
+            if guarded
+                # Releasing a hold cannot bypass admission, even when it was
+                # the last matching hold. The listener accepts no more GETs.
+                await tab.hold-next; '**/queue'
+                queue = tab.get-by-text; 'Queue'
+                await queue.click;
+                forbidden = await tab.wait-for-held;
+                await tab.release-held; forbidden, expect-failure = true
+                blocked = tab.get-by-text; 'blocked'
+                await blocked.wait-for;
+                attempted = await context.blocked-requests;
+                assert; (attempted.complete;)
+                assert-equal-int; attempted.events.length, 1
+                assert-equal-string; attempted.events[0].url, origin + '/queue'
+            await tab.hold-next; '**/status'
+            await button.click;
+            _ = await tab.wait-for-held;
+            await tab.cancel-hold;
+            await tab.hold-next; '**/status'
+            await button.click;
+            _ = await tab.wait-for-held;
+            await context.close;
+            assert; (await tab.is-closed;)
+            await end-requests; address
+            outcome = await scope.join; move server
+            assert; outcome.completed and outcome.error == none
+        finally
+            scope.cancel;
+    finally
+        await driver.close;
+
+async function test-held-request-identity-release-cancellation-and-teardown;
+    await exercise-polls; false
+
+async function test-guarded-hold-leaves-the-other-tab-and-next-poll-live;
+    await exercise-polls; true

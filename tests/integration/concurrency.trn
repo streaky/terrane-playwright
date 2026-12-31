@@ -1,0 +1,190 @@
+namespace tests/playwright
+
+from /core/collections import list, map
+from /core/encodings import utf8
+from /core/filesystem import filesystem-capability, filesystem-read-bounded, filesystem-remove
+from /core/filesystem/paths import path
+from /core/networking import connect-tcp, listen-tcp, socket-address-from-string, tcp-listener, tcp-stream
+from /core/process import current-process-id
+from /core/process/child import run-process-async
+from /core/testing import assert, deny, assert-equal-string, fail, test-package-root, test-infrastructure-failure
+from /streaky/playwright import launch, page, request-options, playwright-error
+
+# Read the complete known form body before treating a connection as a write.
+private async function read-claim string; stream ref tcp-stream
+    request = ''
+    while not (request.contains; "\r\n\r\n") or (not (request.contains; 'claim=alpha') and not (request.contains; 'claim=beta') and not (request.contains; 'claim=once'))
+        chunk = await stream.read-async; 8192
+        if chunk.failed or chunk.end or request.bytes.length > 32768
+            fail; 'Incomplete claim request'
+        request = request + (chunk.data.decode; utf8)
+    return move request
+
+private async function compete string; tab page, origin string, name string
+    form map of string, string = map;
+    form.set; 'claim', name
+    options = instance request-options; { form = move form }
+    client = tab.request;
+    reply = await client.post; origin + '/claim', move options
+    return reply.text;
+
+private async function serve-competitors; listener tcp-listener
+    first = await listener.accept;
+    deny; first.failed
+    first-stream = move first.value
+    first-request = await read-claim; first-stream
+    second = await listener.accept;
+    deny; second.failed
+    second-stream = move second.value
+    second-request = await read-claim; second-stream
+    assert; (first-request.contains.start; 'POST /claim ')
+    assert; (second-request.contains.start; 'POST /claim ')
+    # Neither response is written until both complete requests are in flight.
+    if first-request.contains; 'claim=alpha'
+        assert; (second-request.contains; 'claim=beta')
+        first-reply = b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nwinner'
+        second-reply = b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nloser'
+    else
+        assert; (first-request.contains; 'claim=beta')
+        assert; (second-request.contains; 'claim=alpha')
+        first-reply = b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nloser'
+        second-reply = b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nwinner'
+    sent-first = await first-stream.write-all-async; move first-reply
+    deny; sent-first.failed
+    sent-second = await second-stream.write-all-async; move second-reply
+    deny; sent-second.failed
+    first-stream.close;
+    second-stream.close;
+
+async function test-independent-browsers-compete-before-either-reply;
+    listener = await listen-tcp; '127.0.0.1:0'
+    origin = 'http://' + listener.local-address
+    first = await launch; (settings;)
+    try
+        second = await launch; (settings;)
+        try
+            first-page = await first.new-page;
+            second-page = await second.new-page;
+            scope = task-scope;
+            server = scope.spawn; (serve-competitors; move listener)
+            alpha = scope.spawn; (compete; first-page, origin, 'alpha')
+            beta = scope.spawn; (compete; second-page, origin, 'beta')
+            try
+                first-result = await scope.join; move alpha
+                second-result = await scope.join; move beta
+                server-result = await scope.join; move server
+                assert; first-result.error == none
+                assert; second-result.error == none
+                assert; server-result.error == none
+                alpha-value = first-result.value
+                beta-value = second-result.value
+                if alpha-value != none
+                    assert-equal-string; alpha-value, 'winner'
+                else
+                    fail; 'First contender did not return a result'
+                if beta-value != none
+                    assert-equal-string; beta-value, 'loser'
+                else
+                    fail; 'Second contender did not return a result'
+            finally
+                scope.cancel;
+        finally
+            await second.close;
+    finally
+        await first.close;
+
+# Put a marker behind any pending connections. Cancelling accept on the
+# client error would leave a retry queued but unobserved.
+async function end-requests; address string
+    connection = await connect-tcp; (socket-address-from-string; address).value
+    deny; connection.failed
+    stream = move connection.value
+    sent = await stream.write-all-async; b'!'
+    deny; sent.failed
+    stream.close;
+
+async function expect-end; listener tcp-listener
+    next = await listener.accept;
+    deny; next.failed
+    stream = move next.value
+    marker = await stream.read-exact-async; 1
+    stream.close;
+    if marker.failed or marker.data != b'!'
+        fail; 'Unexpected additional connection to the listener'
+
+private async function kill-after-claim; listener tcp-listener, pid string
+    accepted = await listener.accept;
+    deny; accepted.failed
+    stream = move accepted.value
+    request = await read-claim; stream
+    assert; (request.contains.start; 'POST /claim ')
+    assert; (request.contains; 'claim=once')
+    killed = await run-process-async; '/usr/bin/kill', (list; '-KILL', pid), timeout-ms = 5000
+    deny; killed.status.timed-out
+    code = killed.status.exit-code
+    if code != none
+        assert; code == 0
+    else
+        fail; 'Could not stop the driver'
+    await expect-end; move listener
+
+async function test-dead-driver-does-not-retry-a-write;
+    root = test-package-root;
+    if root == none
+        throw test-infrastructure-failure; 'Missing package root'
+    options = settings;
+    options.driver = root + '/tests/fixtures/killable-driver.cjs'
+    listener = await listen-tcp; '127.0.0.1:0'
+    address = listener.local-address
+    origin = 'http://' + address
+    pid-path = instance path; 'playwright-driver-' + ((current-process-id;).to-string;) + '.pid'
+    driver = await launch; move options
+    try
+        tab = await driver.new-page;
+        saved = filesystem-read-bounded; (filesystem-capability;), pid-path, 32
+        deny; saved.failed
+        pid = saved.data.decode; utf8
+        scope = task-scope;
+        monitor = scope.spawn; (kill-after-claim; move listener, move pid)
+        try
+            try
+                _ = await compete; tab, origin, 'once'
+                fail; 'A killed driver returned a successful write'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'driver')
+                deny; (problem.message.contains; 'deadline')
+            deny; (driver.is-open;)
+            try
+                _ = await compete; tab, origin, 'once'
+                fail; 'The dead session accepted another write'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'closed')
+            await end-requests; address
+            outcome = await scope.join; move monitor
+            assert; outcome.completed and outcome.error == none
+        finally
+            scope.cancel;
+    finally
+        await driver.close;
+        _ = filesystem-remove; (filesystem-capability;), pid-path
+
+async function test-refused-navigation-reports-failure;
+    driver = await launch; (settings;)
+    listener = await listen-tcp; '127.0.0.1:0'
+    url = 'http://' + listener.local-address + '/missing'
+    listener.close;
+    try
+        tab = await driver.new-page;
+        try
+            _ = await tab.goto; url
+            fail; 'Navigation to a closed listener succeeded'
+        catch playwright-error as problem
+            assert; (problem.message.contains; 'goto:')
+        events = await tab.events;
+        assert; (events.complete;)
+        for event in events.events
+            if event.kind == 'requestfailed' and event.url == url
+                return
+        fail; 'No transport failure was observed for the refused navigation'
+    finally
+        await driver.close;

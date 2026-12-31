@@ -1,0 +1,158 @@
+namespace tests/playwright
+
+from /core/codecs import encode-base64
+from /core/collections import list, range
+from /core/filesystem import filesystem-capability, filesystem-read-bounded, filesystem-write-atomic
+from /core/filesystem/paths import path
+from /core/networking import listen-tcp, tcp-listener
+from /core/testing import assert, deny, assert-equal-int, assert-equal-string, assert-equal-bytes, fail
+from /streaky/playwright import launch, multipart-form, request-options
+
+# Search bytes rather than decoding a binary multipart body as UTF-8.
+private function has-bytes bool; haystack ref bytes, needle ref bytes
+    if needle.length > haystack.length
+        return false
+    for start in (range; 0, haystack.length - needle.length + 1)
+        if haystack[range; start, start + needle.length] == needle
+            return true
+    return false
+
+private async function receive-multipart bytes; listener tcp-listener
+    accepted = await listener.accept;
+    if accepted.failed
+        fail; accepted.message
+    stream = move accepted.value
+    request = b''
+    # This marker is the last file's payload, not a timeout or a read boundary.
+    while not (has-bytes; request, b'\xff\xd8\xff\0last-image\xff\xd9')
+        chunk = await stream.read-async; 8192
+        if chunk.failed or chunk.end or request.length > 1048576
+            fail; 'Incomplete multipart request'
+        request = (move request).concat; chunk.data
+    sent = await stream.write-all-async; b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK'
+    deny; sent.failed
+    stream.close;
+    return move request
+
+async function test-direct-multipart-preserves-repeated-fields-and-binary-files;
+    listener = await listen-tcp; '127.0.0.1:0'
+    origin = 'http://' + listener.local-address
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        api = tab.request;
+        multipart = instance multipart-form;
+        multipart.field; 'tag', 'first & café'
+        multipart.field; 'tag', 'second'
+        multipart.file; 'images', 'one.png', 'image/png', b'\x89PNG\r\n\x1a\n\0first-image'
+        multipart.file; 'images', 'two.jpg', 'image/jpeg', b'\xff\xd8\xff\0last-image\xff\xd9'
+        options = instance request-options; { multipart = move multipart }
+        scope = task-scope;
+        worker = scope.spawn; (receive-multipart; move listener)
+        try
+            reply = await api.post; origin + '/upload', move options
+            outcome = await scope.join; move worker
+        finally
+            scope.cancel;
+        observed = outcome.value
+        if observed != none
+            assert; (has-bytes; observed, b'POST /upload HTTP/1.1\r\n')
+            assert; (has-bytes; observed, b'multipart/form-data; boundary=')
+            assert; (has-bytes; observed, b'name="tag"\r\n\r\nfirst & caf\xc3\xa9\r\n')
+            assert; (has-bytes; observed, b'name="tag"\r\n\r\nsecond\r\n')
+            assert; (has-bytes; observed, b'name="images"; filename="one.png"\r\ncontent-type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\0first-image\r\n')
+            assert; (has-bytes; observed, b'name="images"; filename="two.jpg"\r\ncontent-type: image/jpeg\r\n\r\n\xff\xd8\xff\0last-image\xff\xd9')
+        else
+            fail; 'The server did not receive multipart bytes'
+        assert-equal-int; reply.status, 200
+        assert-equal-string; (reply.text;), 'OK'
+    finally
+        await driver.close;
+
+async function test-multiple-file-input-keeps-distinct-screenshot-bytes;
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        await tab.set-content; '<div style="width:80px;height:60px;background:red">Image</div><input type="file" multiple>'
+        image = tab.locator; 'div'
+        png = await image.screenshot;
+        jpeg = await image.screenshot; 'jpeg', 85, 'css'
+        assert-equal-bytes; png[range; 0, 8], b'\x89PNG\r\n\x1a\n'
+        assert-equal-bytes; jpeg[range; 0, 3], b'\xff\xd8\xff'
+        png-write = filesystem-write-atomic; (filesystem-capability;), (instance path; 'multipart-input.png'), png
+        jpeg-write = filesystem-write-atomic; (filesystem-capability;), (instance path; 'multipart-input.jpg'), jpeg
+        deny; png-write.failed or jpeg-write.failed
+        input = tab.locator; 'input'
+        await input.set-input-files; (list; 'multipart-input.png', 'multipart-input.jpg')
+        files = await input.evaluate; 'async el => Promise.all(Array.from(el.files, async f => ({name:f.name, type:f.type, data:btoa(Array.from(new Uint8Array(await f.arrayBuffer()), b => String.fromCharCode(b)).join(""))})))'
+        first = (files.item; 0).value
+        second = (files.item; 1).value
+        assert-equal-string; (first.field; 'name').value.scalar, 'multipart-input.png'
+        assert-equal-string; (first.field; 'type').value.scalar, 'image/png'
+        assert-equal-string; (first.field; 'data').value.scalar, (encode-base64; png, false, true)
+        assert-equal-string; (second.field; 'name').value.scalar, 'multipart-input.jpg'
+        assert-equal-string; (second.field; 'type').value.scalar, 'image/jpeg'
+        assert-equal-string; (second.field; 'data').value.scalar, (encode-base64; jpeg, false, true)
+    finally
+        await driver.close;
+
+async function test-passive-download-observation-and-completeness;
+    driver = await launch; (settings;)
+    try
+        tab = await driver.new-page;
+        markup = >>
+            <form onsubmit="event.preventDefault(); document.querySelector('output').textContent='cancelled'">
+              <button>Cancel report</button>
+            </form><output></output>
+            <a download="report.txt" href="data:text/plain,Line%201%0ALine%202">Download report</a>
+        await tab.set-content; move markup
+        _ = await tab.events;
+        cancel = tab.get-by-role; 'button', 'Cancel report'
+        await cancel.click;
+        output = tab.locator; 'output'
+        assert-equal-string; (await output.inner-text;), 'cancelled'
+        cancelled = await tab.events;
+        assert; (cancelled.complete;)
+        for event in cancelled.events
+            deny; event.kind == 'download'
+        link = tab.get-by-role; 'link', 'Download report'
+        name = await link.click-for-download; 'passive-report.txt'
+        assert-equal-string; name, 'report.txt'
+        saved = filesystem-read-bounded; (filesystem-capability;), (instance path; 'passive-report.txt'), 100
+        assert-equal-bytes; saved.data, b'Line 1\nLine 2'
+        downloaded = await tab.events;
+        assert; (downloaded.complete;)
+        saw-download = false
+        for event in downloaded.events
+            if event.kind == 'download'
+                assert-equal-string; event.text, 'report.txt'
+                assert-equal-string; event.url, 'data:text/plain,Line%201%0ALine%202'
+                saw-download = true
+        assert; saw-download
+    finally
+        await driver.close;
+
+async function test-incomplete-event-batches-cannot-prove-download-absence;
+    options = settings;
+    options.event-capacity = 2
+    driver = await launch; move options
+    try
+        tab = await driver.new-page;
+        _ = await tab.evaluate; 'for (let i=0; i<5; ++i) console.log(i); true'
+        overflow = await tab.events;
+        assert; overflow.dropped > 0
+        deny; (overflow.complete;)
+        drained = await tab.events;
+        assert; (drained.complete;)
+    finally
+        await driver.close;
+    disabled-options = settings;
+    disabled-options.event-capacity = 0
+    disabled-driver = await launch; move disabled-options
+    try
+        disabled-tab = await disabled-driver.new-page;
+        _ = await disabled-tab.evaluate; 'console.log("not recorded"); true'
+        disabled = await disabled-tab.events;
+        deny; (disabled.complete;)
+    finally
+        await disabled-driver.close;

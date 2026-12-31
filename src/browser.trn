@@ -15,8 +15,14 @@ public class launch-options
     node string = 'node'
     driver string
 
+public class request-policy
+    origin string
+    blocked-paths list of string
+    image-directory string|none
+
 public class context-options
     base-url string|none
+    network request-policy|none
     width int = 1280
     height int = 720
     device-scale-factor float = 1.0
@@ -43,6 +49,13 @@ private function context-parameters document-value; options context-options|none
         fields.add; 'viewport', (viewport; options.width, options.height)
         fields.add; 'deviceScaleFactor', (decimal; options.device-scale-factor)
         fields.text; 'baseURL', options.base-url
+        policy = options.network
+        if policy != none
+            guard = instance parameters;
+            guard.text; 'origin', policy.origin
+            guard.add; 'paths', (string-array; policy.blocked-paths)
+            guard.text; 'images', policy.image-directory
+            fields.add; 'requestPolicy', (guard.finish;)
         fields.text; 'locale', options.locale
         fields.text; 'colorScheme', options.color-scheme
         fields.flag; 'acceptDownloads', options.accept-downloads
@@ -117,6 +130,9 @@ public class browser-context uses network-controls
         remote = this.remote
         result = await invoke; remote, 'newPage'
         return opened-page; remote.session, move result
+
+    async function blocked-requests event-batch;
+        return event-results; (await invoke; this.remote, 'blockedRequests')
 
     async function clear-cookies;
         _ = await invoke; this.remote, 'clearCookies'

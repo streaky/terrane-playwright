@@ -117,6 +117,8 @@ documentation:
             the matching [[playwright.api.network#response|HTTP response]].
             For a click, use [[playwright.api.locator#triggers]]. See
             [[playwright.guide.network#patterns]] for URL pattern syntax.
+            To release a single poll after another action, use the page's
+            [[playwright.api.network#hold|request hold]] instead.
     - id: inspection
       title: Evaluate and capture
       blocks:
@@ -158,9 +160,12 @@ documentation:
             public class event-batch
                 events list of browser-event
                 dropped int
+                enabled bool
+                function complete bool;
 
             public class browser-event
                 kind string
+                request-id int
                 url string
                 method string
                 status int
@@ -177,15 +182,19 @@ documentation:
           rows:
             - { kind: console, fields: [level, text], meaning: Browser console type and message. }
             - { kind: pageerror, fields: [text], meaning: Uncaught page exception message. }
-            - { kind: request, fields: [method, url], meaning: Outgoing browser request. }
-            - { kind: response, fields: [status, url], meaning: HTTP response including error statuses. }
-            - { kind: requestfailed, fields: [method, url, text], meaning: Request failed at the transport level. }
+            - { kind: request, fields: [request-id, method, url], meaning: Outgoing browser request. }
+            - { kind: response, fields: [request-id, status, url], meaning: HTTP response including error statuses. }
+            - { kind: requestfailed, fields: [request-id, method, url, text], meaning: Request failed at the transport level. }
+            - { kind: download, fields: [url, text], meaning: Download started. The text is the suggested filename. }
         - type: markdown
           markdown: |-
             Each call consumes the currently retained events for this page and
             resets `dropped`. Only interpret fields belonging to the reported
-            kind. Events do not include response bodies. If `dropped` is nonzero,
-            the list is incomplete; see [[playwright.guide.troubleshooting#limits]].
+            kind. Request IDs identify individual requests within this browser,
+            even across drains and for repeated URLs. Events do not include
+            response bodies. `batch.complete;` is true only when collection
+            is enabled and no events were dropped. A disabled or overflowing
+            observer cannot prove absence; see [[playwright.guide.troubleshooting#limits]].
             Closing the page is not a final drain. Collect evidence first.
 
             Event messages preserve valid Unicode. An unpaired UTF-16 surrogate

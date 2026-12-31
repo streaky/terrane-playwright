@@ -8,6 +8,9 @@ const engines = new Map(Object.entries({ chromium, firefox, webkit }));
 const objects = new Map();
 const contexts = new WeakMap();
 const observations = new WeakMap();
+const requestIds = new WeakMap();
+const policies = new WeakMap();
+const holds = new WeakMap();
 let nextId = 1;
 let browser, timeout, capacity, stopping = false;
 
@@ -26,30 +29,197 @@ function registerContext(context) {
   return contexts.get(context);
 }
 
-function registerPage(page) {
-  const context = registerContext(page.context());
-  const id = remember(page);
-  const batch = { events: [], dropped: 0, size: 0 };
-  observations.set(page, batch);
-  if (capacity) {
-    const record = event => {
-      // Bound retained text as well as record count. Never cut a URL or an
-      // error in half and report it as if it were the original observation.
-      const size = (event.url?.length ?? 0) + (event.text?.length ?? 0) + (event.method?.length ?? 0);
-      if (batch.events.length >= capacity || batch.size + size > 1024 * 1024) {
-        batch.dropped++;
+function requestId(request) {
+  if (!requestIds.has(request)) requestIds.set(request, nextId++);
+  return requestIds.get(request);
+}
+
+function eventBuffer() {
+  let events = [], dropped = 0, size = 0;
+  return {
+    record(event) {
+      const length = (event.url?.length ?? 0) + (event.text?.length ?? 0) + (event.method?.length ?? 0);
+      if (events.length >= capacity || size + length > 1024 * 1024) {
+        dropped++;
         return;
       }
-      batch.size += size;
-      batch.events.push(event);
-    };
+      size += length;
+      events.push(event);
+    },
+    drain() {
+      const result = { events, dropped, enabled: capacity > 0 };
+      events = [];
+      dropped = size = 0;
+      return result;
+    },
+  };
+}
+
+async function registerPage(page) {
+  const context = registerContext(page.context());
+  const id = remember(page);
+  const batch = eventBuffer();
+  observations.set(page, batch);
+  if (capacity) {
+    const { record } = batch;
     page.on('pageerror', error => record({ kind: 'pageerror', text: error.message }));
     page.on('console', message => record({ kind: 'console', level: message.type(), text: message.text() }));
-    page.on('request', r => record({ kind: 'request', url: r.url(), method: r.method() }));
-    page.on('response', r => record({ kind: 'response', url: r.url(), status: r.status() }));
-    page.on('requestfailed', r => record({ kind: 'requestfailed', url: r.url(), method: r.method(), text: r.failure()?.errorText ?? '' }));
+    page.on('download', file => record({ kind: 'download', url: file.url(), text: file.suggestedFilename() }));
+    page.on('request', r => record({ kind: 'request', 'request-id': requestId(r), url: r.url(), method: r.method() }));
+    page.on('response', r => record({ kind: 'response', 'request-id': requestId(r.request()), url: r.url(), status: r.status() }));
+    page.on('requestfailed', r => record({ kind: 'requestfailed', 'request-id': requestId(r), url: r.url(), method: r.method(), text: r.failure()?.errorText ?? '' }));
   }
+  const policy = policies.get(page.context());
+  if (policy) await guardRedirects(page, policy);
   return { id, context };
+}
+
+function requestPolicy({ origin, paths, images }, baseURL) {
+  const base = new URL(origin);
+  const directory = images && new URL(images);
+  const web = url => ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+  if (!web(base) || base.href !== base.origin + '/') throw Error('Expected an HTTP(S) origin');
+  if (paths.some(path => !path.startsWith('/') || path.includes('?') || path.includes('#') || path.endsWith('/')))
+    throw Error('Blocked paths must start with / and have no trailing slash, query or fragment');
+  if (images !== undefined && (!directory || !web(directory) || !directory.pathname.endsWith('/') || directory.search || directory.hash))
+    throw Error('Expected an absolute HTTP(S) image directory ending in /');
+  const blocked = eventBuffer();
+  return {
+    baseURL, blocked,
+    admit(url, method, type) {
+      let path;
+      try { path = decodeURIComponent(url.pathname); } catch { /* refuse malformed escapes */ }
+      if (web(url) && path !== undefined) {
+        if (url.origin === base.origin) {
+          if (!paths.some(p => path === p || path.startsWith(p + '/'))) return true;
+        } else if (type === 'image' && method === 'GET' && directory && url.origin === directory.origin &&
+                   url.pathname.startsWith(directory.pathname) && !/[/\\]\.\.?([/\\]|$)/.test(path)) return true;
+      }
+      blocked.record({ kind: 'blocked', method, url: url.href, text: type });
+      return false;
+    },
+  };
+}
+
+async function openContext(options, singlePage) {
+  const { requestPolicy: rules, ...settings } = options;
+  if (!rules) return singlePage ? browser.newPage(settings) : browser.newContext(settings);
+  if (browser.browserType() !== chromium) throw Error('Request policies require Chromium redirect interception');
+  const policy = requestPolicy(rules, settings.baseURL);
+  settings.serviceWorkers = 'block';
+  // The native shortcut awaits its private context's shutdown on page.close().
+  // A detached close listener races the next command and driver teardown.
+  const owner = singlePage ? await browser.newPage(settings) : await browser.newContext(settings);
+  const context = singlePage ? owner.context() : owner;
+  policies.set(context, policy);
+  try {
+    // A predicate, not a string glob: unroute("**/*") cannot remove the guard.
+    await context.route(() => true, route => {
+      const r = route.request();
+      return policy.admit(new URL(r.url()), r.method(), r.resourceType()) ? route.continue() : route.abort('blockedbyclient');
+    });
+    await context.routeWebSocket('**/*', socket => {
+      policy.blocked.record({ kind: 'blocked', url: socket.url(), text: 'websocket' });
+      return socket.close();
+    });
+    return owner;
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+// Playwright routes see only the first hop. Chromium pauses each redirect
+// separately, before sending the redirected request, including a second hop.
+async function guardRedirects(page, policy) {
+  const session = await page.context().newCDPSession(page);
+  session.on('Fetch.requestPaused', async ({ requestId, redirectedRequestId, request, resourceType }) => {
+    const allow = !redirectedRequestId || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
+    try {
+      if (allow) await session.send('Fetch.continueRequest', { requestId });
+      else await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+    } catch (error) {
+      // A cancelled request may disappear while the CDP command is in flight.
+      if (!page.isClosed() && !/Invalid InterceptionId/.test(error.message)) throw error;
+    }
+  });
+  await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+}
+
+// Keep the hold and the admission handler in the same route chain. Expiring
+// the last page route on fallback can resume it before a context handler runs.
+// Page request events identify the owner even before a navigation has a frame.
+async function holdNext(page, pattern) {
+  if (holds.has(page)) throw Error('A request hold is already armed');
+  const incoming = new WeakSet();
+  const hold = { pattern, track: request => incoming.add(request) };
+  hold.ready = new Promise(resolve => {
+    hold.capture = route => {
+      if (hold.route || !incoming.has(route.request())) return route.fallback();
+      hold.route = route;
+      hold.id = requestId(route.request());
+      resolve(hold.id);
+    };
+  });
+  page.on('request', hold.track);
+  try {
+    await page.context().route(pattern, hold.capture);
+  } catch (error) {
+    page.off('request', hold.track);
+    throw error;
+  }
+  holds.set(page, hold);
+}
+
+async function disarm(page, hold) {
+  holds.delete(page);
+  page.off('request', hold.track);
+  await page.context().unroute(hold.pattern, hold.capture);
+}
+
+async function cancelHold(page) {
+  const hold = holds.get(page);
+  if (!hold) return;
+  // Removing the last handler first would let a pending write escape.
+  try {
+    if (hold.route) await hold.route.abort();
+  } finally {
+    await disarm(page, hold);
+  }
+}
+
+async function waitForHeld(page, options) {
+  const hold = holds.get(page);
+  if (!hold) throw Error('No request hold is armed');
+  let timer;
+  try {
+    return await Promise.race([hold.ready, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Timeout waiting for held request')), options.timeout ?? timeout);
+    })]);
+  } catch (error) {
+    await cancelHold(page);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function releaseHeld(page, id, options) {
+  const hold = holds.get(page);
+  if (!hold?.route || hold.id !== id) throw Error('No matching held request');
+  const request = hold.route.request();
+  let controller;
+  try {
+    if (!options.expectFailure || request.failure()) return await hold.route.fallback();
+    controller = new AbortController();
+    const failed = page.waitForEvent('requestfailed', {
+      predicate: other => other === request, timeout: options.timeout ?? timeout, signal: controller.signal,
+    });
+    await Promise.all([failed, hold.route.fallback()]);
+  } finally {
+    controller?.abort();
+    await disarm(page, hold);
+  }
 }
 
 const selectors = new Set([
@@ -123,6 +293,7 @@ async function dispatch({ id, steps = [], method, args = [] }) {
       target = target[step](...values);
     } else throw new Error('Unknown locator step');
   }
+  if (method === 'close' && holds.has(owner)) await cancelHold(owner);
   if (direct.has(method)) return { value: await target[method](...args) };
   if (devices.has(method)) {
     const [device, action] = method.split('.');
@@ -131,8 +302,17 @@ async function dispatch({ id, steps = [], method, args = [] }) {
   }
   const [first, second, third] = args;
   switch (method) {
-    case 'newContext': return { value: registerContext(await browser.newContext(first)) };
-    case 'newPage': return { value: registerPage(await owner.newPage(...args)) };
+    case 'newContext': return { value: registerContext(await openContext(first, false)) };
+    case 'newPage': return { value: await registerPage(owner === browser ? await openContext(first, true) : await owner.newPage()) };
+    case 'blockedRequests': {
+      const policy = policies.get(owner);
+      if (!policy) throw Error('No request policy on this context');
+      return { value: policy.blocked.drain() };
+    }
+    case 'holdNext': await holdNext(owner, first); return {};
+    case 'waitForHeld': return { value: await waitForHeld(owner, first) };
+    case 'releaseHeld': await releaseHeld(owner, first, second); return {};
+    case 'cancelHold': await cancelHold(owner); return {};
     case 'storageState': return { value: await owner.storageState(), replacer: storageValue };
     case 'traceStart': await owner.tracing.start(first); return {};
     case 'traceStop': await owner.tracing.stop({ path: first }); return {};
@@ -166,7 +346,7 @@ async function dispatch({ id, steps = [], method, args = [] }) {
       await target.setInputFiles({ name: first, mimeType: second, buffer: Buffer.from(third, 'base64') });
       return {};
     }
-    case 'clickForPopup': return { value: registerPage(await waitDuring(owner, 'popup', first, s => target.click(s))) };
+    case 'clickForPopup': return { value: await registerPage(await waitDuring(owner, 'popup', first, s => target.click(s))) };
     case 'clickForDownload': {
       const file = await waitDuring(owner, 'download', second, s => target.click(s));
       await file.saveAs(first);
@@ -176,20 +356,30 @@ async function dispatch({ id, steps = [], method, args = [] }) {
     case 'gotoForResponse': return captureResponse(await waitDuring(owner, 'response', third, s => owner.goto(first, s), second));
     case 'waitForResponse': return captureResponse(await owner.waitForResponse(first, second));
     case 'fetch': {
-      const reply = await owner.request.fetch(first, second);
+      const policy = policies.get(owner === browser || contexts.has(owner) ? owner : owner.context());
+      let url = first;
+      if (policy) {
+        const destination = new URL(first, policy.baseURL);
+        if (!policy.admit(destination, second.method, 'api')) throw Error('Destination blocked by request policy');
+        if (second.maxRedirects) throw Error('Guarded API requests cannot follow redirects');
+        second.maxRedirects = 0;
+        url = destination.href;
+      }
+      if (second.multipart) {
+        const form = new FormData();
+        for (const [field, value, type, data] of second.multipart) {
+          form.append(field, data === undefined ? value : new File([Buffer.from(data, 'base64')], value, { type }));
+        }
+        second.multipart = form;
+      }
+      const reply = await owner.request.fetch(url, second);
       try {
         return { value: await responseInfo(reply), body: await reply.body() };
       } finally {
         await reply.dispose();
       }
     }
-    case 'events': {
-      const batch = observations.get(owner);
-      const { events, dropped } = batch;
-      batch.events = [];
-      batch.dropped = batch.size = 0;
-      return { value: { events, dropped } };
-    }
+    case 'events': return { value: observations.get(owner).drain() };
     default: throw new Error('Unknown Playwright operation');
   }
 }

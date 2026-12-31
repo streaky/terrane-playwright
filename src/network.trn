@@ -1,14 +1,31 @@
 namespace streaky/playwright
 
+from /core/codecs import encode-base64
 from /core/collections import list, map
-from /core/documents import document-decodable, document-value, make-document-string as string-value
+from /core/documents import document-decodable, document-value, make-document-list, make-document-string as string-value
 from /core/documents/json import decode-typed-json, default-json-options, parse-json
 from /core/encodings import utf8
 from /core/errors import decode-error
 
+# Keep form entries in submission order, including repeated names. Files
+# are values, not driver-side paths.
+public class multipart-form
+    private parts list of document-value
+
+    mutable function field; name string, value string
+        this.parts.append; (string-array; (list; move name, move value))
+
+    mutable function file; field string, name string, mime-type string, data bytes
+        encoded = encode-base64; move data, false, true
+        this.parts.append; (string-array; (list; move field, move name, move mime-type, move encoded))
+
+    private function encoded document-value;
+        return checked-document; (make-document-list; this.parts)
+
 public class request-options
     headers map of string, string
     form (map of string, string)|none
+    multipart multipart-form|none
     data string|none
     json document-value|none
     max-redirects int|none
@@ -82,16 +99,24 @@ private function request-parameters document-value; method string, options reque
         if redirects < 0 or redirects > 2147483647
             throw playwright-error; 'Invalid redirect limit'
         fields.integer; 'maxRedirects', redirects
-    form = options.form
-    json = options.json
-    headers = options.headers
-    if form != none
+    multipart = move options.multipart
+    form = move options.form
+    json = move options.json
+    headers = move options.headers
+    if multipart != none
+        if form != none or json != none or options.data != none
+            throw playwright-error; 'Choose only one of multipart, form, json or data'
+        for name in (headers.keys;)
+            if (name.lower;) == 'content-type'
+                throw playwright-error; 'Multipart sets its own Content-Type including the boundary'
+        fields.add; 'multipart', (multipart.encoded;)
+    else if form != none
         if json != none or options.data != none
-            throw playwright-error; 'Choose only one of form, json or data'
+            throw playwright-error; 'Choose only one of multipart, form, json or data'
         fields.add; 'form', (string-map; move form)
     else if json != none
         if options.data != none
-            throw playwright-error; 'Choose only one of form, json or data'
+            throw playwright-error; 'Choose only one of multipart, form, json or data'
         content-type = false
         for name in (headers.keys;)
             if (name.lower;) == 'content-type'
