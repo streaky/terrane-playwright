@@ -1,6 +1,6 @@
 namespace tests/playwright
 
-from /core/collections import list
+from /core/collections import list, range
 from /core/documents import make-document-string
 from /core/encodings import utf8
 from /core/networking import listen-tcp, tcp-listener
@@ -44,7 +44,7 @@ private async function check-guard; tab page, origin string, foreign string
     await context.unroute; '**/*'
     safe = await tab.evaluate; 'fetch("/queue-info").then(r => r.status)'
     assert-equal-string; safe.scalar, '200'
-    for path in (list; '/queue?which=1', '/queue/item', '/%71ueue', foreign + '/leak', '/jump')
+    for path in (list; '/queue?which=1', '/queue/item', '/%71ueue', foreign + '/leak', '/jump', origin + '//queue', '/%2Fqueue/item', '/a%20b', '/a b/item', '/x//y', '/bad%')
         denied = await tab.evaluate; 'url => fetch(url,{mode:"no-cors"}).then(()=>false,()=>true)', (make-document-string; path)
         assert-equal-string; denied.scalar, 'true'
     api = context.request;
@@ -57,7 +57,7 @@ private async function check-guard; tab page, origin string, foreign string
     catch playwright-error as problem
         assert; (problem.message.contains; 'redirects')
     client = tab.request;
-    for url in (list; '/queue', foreign + '/direct')
+    for url in (list; '/queue', origin + '//queue', '/a b', '/a%20b', foreign + '/direct')
         try
             _ = await client.post; url, (instance request-options; { data = 'private' })
             fail; 'The direct API client sent a forbidden write'
@@ -65,12 +65,14 @@ private async function check-guard; tab page, origin string, foreign string
             assert; (problem.message.contains; 'blocked')
     blocked = await context.blocked-requests;
     assert; (blocked.complete;)
-    assert-equal-int; blocked.events.length, 7
+    assert-equal-int; blocked.events.length, 16
     assert-equal-string; blocked.events[0].url, origin + '/queue?which=1'
     assert-equal-string; blocked.events[3].url, foreign + '/leak'
     assert-equal-string; blocked.events[4].url, foreign + '/leak'
-    assert-equal-string; blocked.events[6].text, 'api'
-    assert-equal-string; blocked.events[6].method, 'POST'
+    assert-equal-string; blocked.events[5].url, origin + '//queue'
+    assert-equal-string; blocked.events[7].url, origin + '/a%20b'
+    assert-equal-string; blocked.events[15].text, 'api'
+    assert-equal-string; blocked.events[15].method, 'POST'
     assert-equal-int; (await context.blocked-requests;).events.length, 0
 
 async function test-admission-precedes-browser-and-direct-dispatch;
@@ -82,9 +84,19 @@ async function test-admission-precedes-browser-and-direct-dispatch;
         other = sink.local-address
         origin = 'http://' + address
         foreign = 'http://' + other
+        for invalid in (list; '/bad%', '/bad%2F', '/a/../b')
+            try
+                invalid-policy = instance request-policy; {
+                    origin = origin
+                    blocked-paths = (list; invalid)
+                }
+                _ = await driver.new-context; (instance context-options; { network = move invalid-policy })
+                fail; 'Malformed path accepted in a request policy'
+            catch playwright-error as problem
+                assert; (problem.message.contains; 'Blocked paths')
         policy = instance request-policy; {
             origin = origin
-            blocked-paths = (list; '/queue')
+            blocked-paths = (list; '/queue', '/a%20b', '/x/y')
         }
         context = await driver.new-context; (instance context-options; {
             base-url = origin
@@ -183,7 +195,16 @@ private async function serve-polls; listener tcp-listener, guarded bool
 private async function interrupt-poll; tab page, peer page|none, origin string
     button = tab.get-by-text; 'Check'
     field = tab.locator; 'input'
+    context = tab.context;
+    await context.abort-route; '**/status'
     await tab.hold-next; '**/status'
+    # A later context rule handles the request before it reaches the hold.
+    # Removing both static handlers must leave the original hold armed.
+    await context.fulfill-route; '**/status', 'override'
+    response = await tab.evaluate; 'fetch("/status").then(r => r.text())'
+    assert-equal-string; response.scalar, 'override'
+    await context.unroute; '**/status'
+    await tab.unroute; '**/status'
     if peer != none
         _ = await peer.goto; origin + '/status'
         assert-equal-string; (await peer.title;), 'Other tab'
@@ -285,3 +306,155 @@ async function test-held-request-identity-release-cancellation-and-teardown;
 
 async function test-guarded-hold-leaves-the-other-tab-and-next-poll-live;
     await exercise-polls; true
+
+private async function serve-popups; listener tcp-listener, foreign string
+    html = "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+    redirect = "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: "
+    await exchange; listener, '/', html + '<a target="_blank" href="/click">Click</a><a target="_blank" href="/allowed">Allowed</a>'
+    await exchange; listener, '/click', redirect + foreign + "/click\r\n\r\n"
+    await exchange; listener, '/allowed', redirect + "/landing\r\n\r\n"
+    await exchange; listener, '/landing', html + '<title>Allowed</title>'
+    await exchange; listener, '/later', redirect + foreign + "/later\r\n\r\n"
+    await exchange; listener, '/open', redirect + "/hop\r\n\r\n"
+    await exchange; listener, '/hop', redirect + foreign + "/open\r\n\r\n"
+    await exchange; listener, '/noopener', redirect + "/queue/popup\r\n\r\n"
+    await expect-end; move listener
+
+# A noopener window has no handle on which the opener can await navigation.
+# Wait for the policy decision, not an arbitrary page-load delay.
+private async function expect-block; tab page, url string
+    context = tab.context;
+    for attempt in (range; 0, 100)
+        batch = await context.blocked-requests;
+        assert; (batch.complete;)
+        if batch.events.length > 0
+            assert-equal-int; batch.events.length, 1
+            assert-equal-string; batch.events[0].url, url
+            return
+        # The test clock can be virtual; yield on the actual browser clock.
+        _ = await tab.evaluate; 'new Promise(resolve => setTimeout(() => resolve(true), 20))'
+    fail; 'No blocked request for ' + url
+
+private async function check-popups; tab page, origin string, foreign string
+    _ = await tab.goto; '/'
+    link = tab.get-by-text; 'Click'
+    popup = await link.click-for-popup;
+    await expect-block; tab, foreign + '/click'
+    await popup.close;
+    link-ok = tab.get-by-text; 'Allowed'
+    allowed = await link-ok.click-for-popup;
+    await allowed.wait-for-load-state;
+    assert-equal-string; (await allowed.title;), 'Allowed'
+    denied = await allowed.evaluate; 'fetch("/later", {mode:"no-cors"}).then(()=>false,()=>true)'
+    assert-equal-string; denied.scalar, 'true'
+    await expect-block; tab, foreign + '/later'
+    # A previously opened window may emit its popup event after the policy
+    # decision. Finish all click waiters before creating unclaimed windows.
+    _ = await tab.evaluate; 'window.open("/open"); true'
+    await expect-block; tab, foreign + '/open'
+    _ = await tab.evaluate; 'window.open("/noopener", "_blank", "noopener"); true'
+    await expect-block; tab, origin + '/queue/popup'
+
+private async function serve-workers; listener tcp-listener, foreign string
+    await exchange; listener, '/', "200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Workers</title>"
+    script = >>
+        const blocked = url => {
+          try { new WebSocket(url); return 'sent'; }
+          catch (error) { return error.name; }
+        };
+        const first = blocked('ws://' + location.host + '/queue/ws');
+        onmessage = async ({data: other}) => {
+          const denied = url => fetch(url, {mode:'no-cors'}).then(() => false, () => true);
+          const results = [first, blocked(other.replace('http:', 'ws:') + '/socket'),
+                           await denied(other + '/worker'), await denied('/jump')];
+          postMessage(results);
+        }
+    await exchange; listener, '/worker.js', "200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\n" + script
+    await exchange; listener, '/jump', "302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + foreign + "/redirect\r\n\r\n"
+    await expect-end; move listener
+
+private async function check-workers; tab page, address string, other string
+    _ = await tab.goto; '/'
+    shared = >>
+        other => {
+          const source = `fetch('${other}/shared'); fetch('${location.origin}/queue/item',{method:'POST'}); new WebSocket('${other.replace('http:', 'ws:')}/shared')`;
+          const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+          try { new SharedWorker(url); return 'started'; } catch (error) { return error.name; }
+        }
+    foreign = 'http://' + other
+    result = await tab.evaluate; shared, (make-document-string; foreign)
+    assert-equal-string; result.scalar, 'ReferenceError'
+    dedicated = >>
+        other => new Promise((resolve, reject) => {
+          const worker = new Worker('/worker.js');
+          worker.onmessage = e => resolve(e.data);
+          worker.onerror = e => reject(Error(e.message));
+          worker.postMessage(other);
+        })
+    results = await tab.evaluate; dedicated, (make-document-string; foreign)
+    assert-equal-string; results.encoded, '["SecurityError","SecurityError",true,true]'
+    context = tab.context;
+    batch = await context.blocked-requests;
+    assert; (batch.complete;)
+    assert-equal-int; batch.events.length, 4
+    assert-equal-string; batch.events[0].text, 'websocket'
+    assert-equal-string; batch.events[0].url, 'ws://' + address + '/queue/ws'
+    assert-equal-string; batch.events[1].url, 'ws://' + other + '/socket'
+    assert-equal-string; batch.events[2].url, foreign + '/worker'
+    assert-equal-string; batch.events[3].url, foreign + '/redirect'
+
+private async function guard-targets; popups bool
+    driver = await launch; (settings;)
+    try
+        site = await listen-tcp; '127.0.0.1:0'
+        sink = await listen-tcp; '127.0.0.1:0'
+        address = site.local-address
+        other = sink.local-address
+        origin = 'http://' + address
+        foreign = 'http://' + other
+        policy = instance request-policy; {
+            origin = origin
+            blocked-paths = (list; '/queue')
+        }
+        tab = await driver.new-page; (instance context-options; {
+            base-url = origin
+            network = move policy
+        })
+        scope = task-scope;
+        forbidden = scope.spawn; (expect-end; move sink)
+        allowed = scope.spawn; (serve-targets; move site, foreign, popups)
+        try
+            if popups
+                await check-popups; tab, origin, foreign
+            else
+                await check-workers; tab, address, other
+                # Browser-level monitoring must not alter a different context.
+                plain = await driver.new-page;
+                await plain.fulfill-route; '**/plain', '<title>Plain</title>'
+                _ = await plain.goto; origin + '/plain'
+                exposed = await plain.evaluate; 'typeof SharedWorker'
+                assert-equal-string; exposed.scalar, 'function'
+                await plain.close;
+            await tab.close;
+            await end-requests; address
+            await end-requests; other
+            local-result = await scope.join; move allowed
+            foreign-result = await scope.join; move forbidden
+            assert; local-result.completed and local-result.error == none
+            assert; foreign-result.completed and foreign-result.error == none
+        finally
+            scope.cancel;
+    finally
+        await driver.close;
+
+private async function serve-targets; site tcp-listener, foreign string, popups bool
+    if popups
+        await serve-popups; move site, foreign
+    else
+        await serve-workers; move site, foreign
+
+async function test-guarded-popup-first-navigation-and-later-redirects;
+    await guard-targets; true
+
+async function test-guarded-worker-fetches-and-sockets;
+    await guard-targets; false

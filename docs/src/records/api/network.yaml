@@ -49,8 +49,9 @@ documentation:
 
             `abort-route` produces a failed browser request. `fulfill-route`
             returns a text body and the chosen status and content type, including
-            HTTP errors. `unroute` removes handlers registered for that pattern
-            on this owner. Register before the first request. Use a context
+            HTTP errors. `unroute` removes the static abort and fulfil rules
+            for that pattern on this owner, not a request policy or hold.
+            Register before the first request. Use a context
             route for all its pages, including a popup's first request. These
             routes do not intercept `api-request` calls. See
             [[playwright.guide.network#patterns]] for URL globs and limitations.
@@ -84,17 +85,29 @@ documentation:
           markdown: |-
             `request-policy.origin` is one absolute HTTP or HTTPS origin, not
             a host prefix or base path. `blocked-paths` defaults to an empty
-            string list. Use absolute paths without queries, fragments or
-            trailing slashes. `/jobs` rejects `/jobs?now` and `/jobs/1`, but
-            not `/jobs-old`. The optional `image-directory` is an absolute
+            string list. Use absolute paths without dot segments, queries,
+            fragments or trailing slashes. Both paths and requests are
+            percent-decoded once; `/a%20b` and `/a b` match the same path.
+            Use `%25` for a literal percent sign. Invalid escapes reject the
+            policy or block the request. Runs of slashes and backslashes count
+            as one separator. `/jobs` rejects `/jobs?now`, `//jobs` and
+            `/jobs/1`, but not `/jobs-old`. The optional `image-directory` is an absolute
             URL ending in `/`. Only browser image GETs under that directory
             on the specified other origin qualify, not scripts or API reads.
 
-            An opted-in context blocks service workers and WebSockets. Its
-            HTTP routes check destinations before dispatch; Chromium also
-            checks redirected requests on managed tabs. Other engines reject
-            this option. This test aid is not an OS network sandbox. It does
-            not restrict other browser sessions or processes.
+            Chromium checks HTTP destinations before dispatch, including
+            redirects on the first navigation of a popup. This applies even
+            when the test never requests a handle to that popup. Other
+            engines reject this option.
+
+            Service worker registration is blocked. `SharedWorker` is
+            unavailable in guarded windows because shared workers do not use
+            the page's routes. Feature detection and attempts to use a missing
+            constructor do not produce network events. Dedicated workers can
+            still fetch allowed resources. WebSockets are blocked even in
+            dedicated workers, where the constructor throws `SecurityError`.
+            This test aid is not an OS network sandbox. It does not restrict
+            other browser sessions or processes.
 
             Page and context API clients check the resolved URL separately.
             They return the initial redirect and reject positive redirect
@@ -103,9 +116,10 @@ documentation:
 
             Drain `context.blocked-requests;` after reaching the application
             checkpoint. The separate [[playwright.api.page#events|event-batch]]
-            records `blocked` attempts across pages and the direct API, with
-            URL, method and resource type in `text`. It uses the same capacity
-            as page events. Calling it without a policy is an error.
+            records `blocked` attempts across pages, dedicated workers and
+            the direct API, with URL and resource type in `text`. HTTP events
+            also include the method. It uses the same capacity as page events.
+            Calling it without a policy is an error.
     - id: hold
       title: Hold a single request without blocking the next action
       blocks:
@@ -125,9 +139,11 @@ documentation:
             trigger a background request, then wait for its identity. Do not
             await an action that cannot finish until that same request returns.
             A matching request from another tab does not consume the hold.
-            Later matches proceed normally. A page's static abort or fulfil
-            rule takes priority; hold a real request that reaches context
-            routing. Release only the matching identity;
+            Later matches proceed normally. Matching static abort or fulfil
+            rules on the page take priority, as do matching context rules
+            added **after** the hold. Such a rule handles the request without
+            consuming the hold. `unroute` removes those rules, not the hold.
+            Release only the matching identity;
             the request continues through remaining routes. `expect-failure`
             waits for that request's transport failure, not an HTTP error or
             another request to the same URL. Use it when the app cancels an

@@ -3,6 +3,7 @@
 // One local Playwright instance per Terrane browser. This adapter owns only JS
 // handles, event listeners and conversions that require the Node library. It
 // never runs a scenario or evaluates caller-supplied code in the Node process.
+const { EventEmitter } = require('node:events');
 const { chromium, firefox, webkit } = require('playwright');
 const engines = new Map(Object.entries({ chromium, firefox, webkit }));
 const objects = new Map();
@@ -11,6 +12,7 @@ const observations = new WeakMap();
 const requestIds = new WeakMap();
 const policies = new WeakMap();
 const holds = new WeakMap();
+const staticRoutes = new WeakMap();
 let nextId = 1;
 let browser, timeout, capacity, stopping = false;
 
@@ -70,8 +72,17 @@ async function registerPage(page) {
     page.on('requestfailed', r => record({ kind: 'requestfailed', 'request-id': requestId(r), url: r.url(), method: r.method(), text: r.failure()?.errorText ?? '' }));
   }
   const policy = policies.get(page.context());
-  if (policy) await guardRedirects(page, policy);
+  if (policy && !policy.context) await guardFirstPage(page, policy);
   return { id, context };
+}
+
+// Use the same path segments for a URL copied into the policy and for a
+// request. Refuse ambiguous dot segments exposed by decoding a separator.
+function policyPath(raw) {
+  let path;
+  try { path = decodeURIComponent(raw); } catch { return; }
+  path = path.replace(/[/\\]+/g, '/');
+  if (!/\/\.\.?(\/|$)/.test(path)) return path;
 }
 
 function requestPolicy({ origin, paths, images }, baseURL) {
@@ -79,21 +90,24 @@ function requestPolicy({ origin, paths, images }, baseURL) {
   const directory = images && new URL(images);
   const web = url => ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
   if (!web(base) || base.href !== base.origin + '/') throw Error('Expected an HTTP(S) origin');
-  if (paths.some(path => !path.startsWith('/') || path.includes('?') || path.includes('#') || path.endsWith('/')))
-    throw Error('Blocked paths must start with / and have no trailing slash, query or fragment');
+  const exclusions = paths.map(raw => {
+    const path = policyPath(raw);
+    if (!path || !raw.startsWith('/') || raw.includes('?') || raw.includes('#') || path.endsWith('/'))
+      throw Error('Blocked paths must be absolute with valid escapes and no dot segments, trailing slash, query or fragment');
+    return path;
+  });
   if (images !== undefined && (!directory || !web(directory) || !directory.pathname.endsWith('/') || directory.search || directory.hash))
     throw Error('Expected an absolute HTTP(S) image directory ending in /');
   const blocked = eventBuffer();
   return {
     baseURL, blocked,
     admit(url, method, type) {
-      let path;
-      try { path = decodeURIComponent(url.pathname); } catch { /* refuse malformed escapes */ }
+      const path = policyPath(url.pathname);
       if (web(url) && path !== undefined) {
         if (url.origin === base.origin) {
-          if (!paths.some(p => path === p || path.startsWith(p + '/'))) return true;
+          if (!exclusions.some(p => path === p || path.startsWith(p + '/'))) return true;
         } else if (type === 'image' && method === 'GET' && directory && url.origin === directory.origin &&
-                   url.pathname.startsWith(directory.pathname) && !/[/\\]\.\.?([/\\]|$)/.test(path)) return true;
+                   url.pathname.startsWith(directory.pathname)) return true;
       }
       blocked.record({ kind: 'blocked', method, url: url.href, text: type });
       return false;
@@ -113,6 +127,10 @@ async function openContext(options, singlePage) {
   const context = singlePage ? owner.context() : owner;
   policies.set(context, policy);
   try {
+    // Shared workers have their own network stack outside page routing.
+    const disableSharedWorkers = () => { delete globalThis.SharedWorker; };
+    await context.addInitScript(disableSharedWorkers);
+    if (singlePage) await owner.evaluate(disableSharedWorkers);
     // A predicate, not a string glob: unroute("**/*") cannot remove the guard.
     await context.route(() => true, route => {
       const r = route.request();
@@ -129,21 +147,151 @@ async function openContext(options, singlePage) {
   }
 }
 
-// Playwright routes see only the first hop. Chromium pauses each redirect
-// separately, before sending the redirected request, including a second hop.
-async function guardRedirects(page, policy) {
-  const session = await page.context().newCDPSession(page);
-  session.on('Fetch.requestPaused', async ({ requestId, redirectedRequestId, request, resourceType }) => {
-    const allow = !redirectedRequestId || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
+// A popup's page event is too late for its initial redirect, and may never be
+// observed by the caller. Pause new page targets at the browser, then workers
+// and out-of-process frames at their parent, before any application code runs.
+const guardedContexts = new Map();
+let monitor;
+
+async function guardFirstPage(page, policy) {
+  const context = page.context();
+  try {
+    const session = await context.newCDPSession(page);
+    const { targetInfo } = await session.send('Target.getTargetInfo');
+    if (!monitor) {
+      const root = await browser.newBrowserCDPSession();
+      listenForReplies(root);
+      await watchChildren(root, [{ type: 'page' }]);
+      monitor = root;
+    }
+    policy.context = context;
+    guardedContexts.set(targetInfo.browserContextId, policy);
+    context.once('close', () => guardedContexts.delete(targetInfo.browserContextId));
+    await guardTarget(session, 'page', policy);
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+// Browser auto-attach requires flat sessions, but Playwright's CDPSession
+// cannot address a flat child. Keep the pause until a separate, addressable
+// session has acknowledged setup. Commands must await the target's reply,
+// not just the browser's receipt of the envelope.
+const sessions = new Map();
+function listenForReplies(root) {
+  root.on('Target.receivedMessageFromTarget', ({ sessionId, message }) => {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    const { id, method, params, result, error } = JSON.parse(message);
+    if (method) return session.emit(method, params);
+    const pending = session.pending.get(id);
+    session.pending.delete(id);
+    if (error) pending.reject(Error(error.message));
+    else pending.resolve(result);
+  });
+  root.on('Target.detachedFromTarget', ({ sessionId }) => {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    sessions.delete(sessionId);
+    for (const pending of session.pending.values()) pending.reject(Error('Target closed'));
+  });
+}
+
+async function targetSession(targetId) {
+  const { sessionId } = await monitor.send('Target.attachToTarget', { targetId, flatten: false });
+  const session = new EventEmitter();
+  sessions.set(sessionId, session);
+  session.pending = new Map();
+  session.send = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const message = JSON.stringify({ id, method, params });
+    session.pending.set(id, { resolve, reject });
+    monitor.send('Target.sendMessageToTarget', { sessionId, message }).catch(error => {
+      session.pending.delete(id);
+      reject(error);
+    });
+  });
+  return session;
+}
+
+function guardFailure(policy, error) {
+  // A navigation or close can discard a paused request or its entire target.
+  if (stopping || /Invalid InterceptionId|Target closed|has been closed|No target with given id|No session with given id/.test(error.message)) return;
+  if (!policy) throw error;
+  return policy.context.close({ reason: `Request interception failed: ${error.message}` });
+}
+
+async function watchChildren(parent, filter, owner) {
+  parent.on('Target.attachedToTarget', async ({ sessionId, targetInfo, waitingForDebugger }) => {
+    if (!waitingForDebugger) return; // Existing targets and our own explicit attachments.
+    const policy = owner ?? guardedContexts.get(targetInfo.browserContextId);
     try {
+      if (policy) await guardTarget(await targetSession(targetInfo.targetId), targetInfo.type, policy);
+      await parent.send('Target.detachFromTarget', { sessionId });
+    } catch (error) {
+      await guardFailure(policy, error);
+    }
+  });
+  await parent.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter });
+}
+
+// Runs in a dedicated worker before its first script, including blob and
+// module workers. Playwright's routeWebSocket only runs in window realms.
+function guardWorkerSockets() {
+  const report = globalThis.__terraneBlockedSocket;
+  delete globalThis.__terraneBlockedSocket;
+  globalThis.WebSocket = class WebSocket {
+    constructor(input) {
+      const url = new URL(input, location.href);
+      if (url.protocol === 'http:') url.protocol = 'ws:';
+      if (url.protocol === 'https:') url.protocol = 'wss:';
+      report(url.href);
+      throw new DOMException('WebSocket blocked by request policy', 'SecurityError');
+    }
+  };
+}
+
+async function guardTarget(session, type, policy) {
+  await watchChildren(session, [{ type: 'worker' }, { type: 'iframe' }], policy);
+  if (type === 'worker') {
+    const name = '__terraneBlockedSocket';
+    session.on('Runtime.bindingCalled', event => {
+      if (event.name === name) policy.blocked.record({ kind: 'blocked', url: event.payload, text: 'websocket' });
+    });
+    await session.send('Runtime.enable');
+    await session.send('Runtime.addBinding', { name });
+    const reply = await session.send('Runtime.evaluate', { expression: `(${guardWorkerSockets})()` });
+    if (reply.exceptionDetails) throw Error('Could not install the worker WebSocket guard');
+    return;
+  }
+  // Playwright's route chain checks the first hop; Fetch sees each redirect.
+  session.on('Fetch.requestPaused', async ({ requestId, redirectedRequestId, request, resourceType }) => {
+    try {
+      const allow = !redirectedRequestId || policy.admit(new URL(request.url), request.method, resourceType.toLowerCase());
       if (allow) await session.send('Fetch.continueRequest', { requestId });
       else await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
     } catch (error) {
-      // A cancelled request may disappear while the CDP command is in flight.
-      if (!page.isClosed() && !/Invalid InterceptionId/.test(error.message)) throw error;
+      await guardFailure(policy, error);
     }
   });
   await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+}
+
+// Playwright unroute(pattern) removes every matching handler, including a
+// hold on another page. Remove only the public abort and fulfil handlers.
+async function staticRoute(owner, pattern, handler) {
+  await owner.route(pattern, handler);
+  if (!staticRoutes.has(owner)) staticRoutes.set(owner, new Map());
+  const routes = staticRoutes.get(owner);
+  if (!routes.has(pattern)) routes.set(pattern, []);
+  routes.get(pattern).push(handler);
+}
+
+async function unroute(owner, pattern) {
+  const routes = staticRoutes.get(owner);
+  for (const handler of routes?.get(pattern) ?? []) await owner.unroute(pattern, handler);
+  routes?.delete(pattern);
 }
 
 // Keep the hold and the admission handler in the same route chain. Expiring
@@ -232,7 +380,7 @@ const direct = new Set([
   'waitFor', 'click', 'dblclick', 'hover', 'focus', 'fill', 'press', 'pressSequentially', 'check',
   'uncheck', 'selectOption', 'setInputFiles', 'scrollIntoViewIfNeeded', 'count', 'innerText',
   'textContent', 'inputValue', 'getAttribute', 'allInnerTexts', 'allTextContents', 'isVisible',
-  'isEnabled', 'isDisabled', 'isEditable', 'isChecked', 'boundingBox', 'unroute',
+  'isEnabled', 'isDisabled', 'isEditable', 'isChecked', 'boundingBox',
 ]);
 const devices = new Set([
   'mouse.move', 'mouse.click', 'mouse.up', 'mouse.down', 'mouse.wheel',
@@ -316,8 +464,9 @@ async function dispatch({ id, steps = [], method, args = [] }) {
     case 'storageState': return { value: await owner.storageState(), replacer: storageValue };
     case 'traceStart': await owner.tracing.start(first); return {};
     case 'traceStop': await owner.tracing.stop({ path: first }); return {};
-    case 'abortRoute': await owner.route(first, route => route.abort()); return {};
-    case 'fulfillRoute': await owner.route(first, route => route.fulfill(second)); return {};
+    case 'abortRoute': await staticRoute(owner, first, route => route.abort()); return {};
+    case 'fulfillRoute': await staticRoute(owner, first, route => route.fulfill(second)); return {};
+    case 'unroute': await unroute(owner, first); return {};
     case 'goto': case 'reload': case 'goBack': case 'goForward': {
       const r = await owner[method](...args);
       return { value: r && { status: r.status(), url: r.url() } };
