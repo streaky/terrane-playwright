@@ -212,6 +212,8 @@ documentation:
             async function new-page page;
             async function cookies document-value;
             async function clear-cookies;
+            async function grant-permissions; origin string, permissions list of string
+            async function clear-permissions;
             async function blocked-requests event-batch;
             async function storage-state document-value;
             async function start-tracing; screenshots bool = true, snapshots bool = true, sources bool = false
@@ -224,6 +226,14 @@ documentation:
             another context. It raises `playwright-error` if a storage name
             or value contains an unpaired UTF-16 surrogate, rather than
             returning a modified snapshot. See [[playwright.guide.sessions#snapshot]].
+
+            Grant permissions only for the HTTP or HTTPS origin under test,
+            including its port. A path is not an origin. For example, a copy
+            test can grant Chromium `clipboard-read` and `clipboard-write` for
+            its own local site. Permission names and support depend on the
+            browser. `clear-permissions` resets all permission overrides in this
+            context, including those for other origins. Use a separate context
+            when another task must keep its permissions.
 
             Tracing is context-wide. Start before the first interesting action,
             then stop with the desired archive path **before closing**. See

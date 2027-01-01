@@ -24,6 +24,30 @@ function settings launch-options;
         return move options
     throw test-infrastructure-failure; 'Missing package root'
 
+async function test-context-permissions-stay-on-one-origin;
+    driver = await launch; (settings;)
+    try
+        context = await driver.new-context;
+        tab = await context.new-page;
+        await tab.fulfill-route; '**/*', '<title>Permission probe</title>'
+        origin = 'https://allowed.test'
+        _ = await tab.goto; origin
+        try
+            await context.grant-permissions; origin + '/unrelated', (list; 'geolocation')
+            fail; 'A URL with a path must not grant the entire origin permission'
+        catch playwright-error as problem
+            assert; (problem.message.contains; 'Expected an HTTP(S) origin')
+        probe = 'navigator.permissions.query({name:"geolocation"}).then(result => result.state)'
+        await context.grant-permissions; origin, (list; 'geolocation')
+        assert-equal-string; (await tab.evaluate; probe).scalar, 'granted'
+        _ = await tab.goto; 'https://other.test'
+        deny; (await tab.evaluate; probe).scalar == 'granted'
+        await context.clear-permissions;
+        _ = await tab.goto; origin
+        deny; (await tab.evaluate; probe).scalar == 'granted'
+    finally
+        await driver.close;
+
 async function test-missing-executable-reports-browser-launch-error;
     options = settings;
     options.executable-path = './not-an-installed-browser'

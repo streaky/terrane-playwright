@@ -85,11 +85,16 @@ function policyPath(raw) {
   if (!/\/\.\.?(\/|$)/.test(path)) return path;
 }
 
+function webOrigin(origin) {
+  const url = new URL(origin);
+  if (!['http:', 'https:'].includes(url.protocol) || url.href !== url.origin + '/') throw Error('Expected an HTTP(S) origin');
+  return url;
+}
+
 function requestPolicy({ origin, paths, images }, baseURL) {
-  const base = new URL(origin);
+  const base = webOrigin(origin);
   const directory = images && new URL(images);
   const web = url => ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
-  if (!web(base) || base.href !== base.origin + '/') throw Error('Expected an HTTP(S) origin');
   const exclusions = paths.map(raw => {
     const path = policyPath(raw);
     if (!path || !raw.startsWith('/') || raw.includes('?') || raw.includes('#') || path.endsWith('/'))
@@ -441,7 +446,7 @@ const selectors = new Set([
   'getByAltText', 'getByPlaceholder', 'getByTitle', 'filter', 'first', 'last', 'nth',
 ]);
 const direct = new Set([
-  'version', 'close', 'isClosed', 'setDefaultTimeout', 'clearCookies', 'cookies',
+  'version', 'close', 'isClosed', 'setDefaultTimeout', 'clearCookies', 'clearPermissions', 'cookies',
   'url', 'title', 'content', 'setContent', 'setViewportSize', 'waitForURL', 'waitForLoadState',
   'waitFor', 'click', 'dblclick', 'hover', 'focus', 'fill', 'press', 'pressSequentially', 'check',
   'uncheck', 'selectOption', 'setInputFiles', 'scrollIntoViewIfNeeded', 'count', 'innerText',
@@ -518,6 +523,9 @@ async function dispatch({ id, steps = [], method, args = [] }) {
   switch (method) {
     case 'newContext': return { value: registerContext(await openContext(first, false)) };
     case 'newPage': return { value: await registerPage(owner === browser ? await openContext(first, true) : await owner.newPage()) };
+    case 'grantPermissions':
+      await owner.grantPermissions(second, { origin: webOrigin(first).origin });
+      return {};
     case 'blockedRequests': {
       const policy = policies.get(owner);
       if (!policy) throw Error('No request policy on this context');

@@ -134,6 +134,12 @@ public class browser-context uses network-controls
     async function blocked-requests event-batch;
         return event-results; (await invoke; this.remote, 'blockedRequests')
 
+    async function grant-permissions; origin string, permissions list of string
+        _ = await invoke; this.remote, 'grantPermissions', (list; (string-value; move origin), (string-array; move permissions))
+
+    async function clear-permissions;
+        _ = await invoke; this.remote, 'clearPermissions'
+
     async function clear-cookies;
         _ = await invoke; this.remote, 'clearCookies'
 

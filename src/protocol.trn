@@ -7,6 +7,7 @@ from /core/documents import
     make-document-map, make-document-string
 from /core/documents/json import decode-typed-json, default-json-options, parse-json
 from /core/encodings import utf8
+from /core/errors import throwable
 
 private function checked-document document-value; result document-result
     if result.failed
@@ -146,10 +147,15 @@ private function encode-command bytes; destination ref target, method string, ar
         throw playwright-error; 'Playwright command exceeds 16 MiB'
     return move frame
 
+private async function send-command driver-reply throws throwable; session shared ref driver-session, command bytes
+    return await session.send; move command
+
 private async function invoke driver-reply; destination target, method string, args (list of document-value)|none = none
     command = encode-command; destination, method, move args
-    session = destination.session
-    result = await session.send; move command
+    # Keep the transport's I/O race and cancellation cleanup out of every
+    # caller's polling frame, especially when a journey nests many actions.
+    send async function from shared ref driver-session, bytes to driver-reply throws throwable = send-command
+    result = await send; destination.session, move command
     if result.failed
         throw playwright-error; method + ': ' + result.payload
     return move result
