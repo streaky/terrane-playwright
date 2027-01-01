@@ -16,6 +16,7 @@ private function opened-page page; session shared ref driver-session, result dri
 
 public class browser-event implements document-decodable
     kind string
+    request-id int
     url string
     method string
     status int
@@ -25,6 +26,16 @@ public class browser-event implements document-decodable
 public class event-batch implements document-decodable
     events list of browser-event
     dropped int
+    enabled bool
+
+    function complete bool;
+        return this.enabled and this.dropped == 0
+
+private function event-results event-batch; result driver-reply
+    decoded = decode-typed-json; result.payload, event-batch, (default-json-options;), false
+    if decoded.failed
+        throw playwright-error; 'Invalid event batch from Playwright'
+    return move decoded.value
 
 public class navigation-response implements document-decodable
     status int
@@ -95,6 +106,21 @@ public class page uses locator-queries, network-controls
         args = list; (string-value; move pattern), (timed-options; timeout-ms)
         return response-from; (await invoke; this.remote, 'waitForResponse', move args)
 
+    async function hold-next; pattern string
+        _ = await invoke; this.remote, 'holdNext', (list; (string-value; move pattern))
+
+    async function wait-for-held int; timeout-ms int|none = none
+        result = await invoke; this.remote, 'waitForHeld', (list; (timed-options; timeout-ms))
+        return result.integer;
+
+    async function release-held; request-id int, expect-failure bool = false, timeout-ms int|none = none
+        options = with-timeout; timeout-ms
+        options.flag; 'expectFailure', expect-failure
+        _ = await invoke; this.remote, 'releaseHeld', (list; (number; request-id), (options.finish;))
+
+    async function cancel-hold;
+        _ = await invoke; this.remote, 'cancelHold'
+
     async function reload navigation-response|none; wait-until string = 'load', timeout-ms int|none = none
         return navigation; (await invoke; this.remote, 'reload', (list; (load-options; wait-until, timeout-ms)))
 
@@ -143,11 +169,7 @@ public class page uses locator-queries, network-controls
         return move result.body
 
     async function events event-batch;
-        result = await invoke; this.remote, 'events'
-        decoded = decode-typed-json; result.payload, event-batch, (default-json-options;), false
-        if decoded.failed
-            throw playwright-error; 'Invalid event batch from Playwright'
-        return move decoded.value
+        return event-results; (await invoke; this.remote, 'events')
 
     async function is-closed bool;
         if not (this.remote.session.is-open;)

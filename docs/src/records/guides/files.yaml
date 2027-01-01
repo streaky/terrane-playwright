@@ -103,6 +103,14 @@ documentation:
             there is no preliminary click. Allow downloads on the context and
             keep it open until the save completes. For an assertion about file
             contents, read the saved file with a bounded Terrane filesystem read.
+
+            To check that cancelling a form produced no download, drain page
+            events before acting, wait for the cancellation to finish and drain
+            again. Require a [[playwright.api.page#events|complete batch]] with
+            no `download` events. Use the same page for a positive control:
+            click a real download, verify the saved bytes and look for its
+            suggested filename in the next batch. An event alone proves a
+            download started, not that the file was saved.
     - id: popup
       title: Follow a new window without losing the original page
       blocks:

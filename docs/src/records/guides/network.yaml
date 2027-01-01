@@ -163,8 +163,35 @@ documentation:
           markdown: |-
             `tab.request;` and `context.request;` share browser cookies, but
             their calls do not go through these routes. Use a real test service
-            for API requests, as in [[playwright.tutorial.http-workflow]]. Do
-            not rely on a route to confine traffic to a test environment.
+            for API requests, as in [[playwright.tutorial.http-workflow]].
+            A route alone cannot confine traffic. To check the browser and
+            direct client together use [[playwright.api.network#policy]].
+    - id: cancellation
+      title: Check that an old poll was cancelled
+      blocks:
+        - type: example
+          id: one-poll
+          title: Change the selection while the first request is still pending
+          language: terrane
+          mode: illustrative
+          source: |-
+            await tab.hold-next; '**/status'
+            try
+                await refresh.click;
+                first = await tab.wait-for-held;
+                await account.fill; 'new account'
+                await refresh.click;
+                await tab.release-held; first, expect-failure = true
+                await current.wait-for;
+            finally
+                await tab.cancel-hold;
+        - type: markdown
+          markdown: |-
+            This assumes editing `account` aborts the in-flight fetch.
+            Check the [[playwright.api.network#hold|held identity]] against
+            the failure event, then assert the new visible state. A sleep,
+            a canned response or a failure matching the URL alone cannot
+            distinguish two requests for the same resource.
     - id: diagnostics
       title: Find out what happened without repeating an action
       blocks:

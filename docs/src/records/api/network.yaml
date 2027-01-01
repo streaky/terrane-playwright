@@ -49,8 +49,9 @@ documentation:
 
             `abort-route` produces a failed browser request. `fulfill-route`
             returns a text body and the chosen status and content type, including
-            HTTP errors. `unroute` removes handlers registered for that pattern
-            on this owner. Register before the first request. Use a context
+            HTTP errors. `unroute` removes the static abort and fulfil rules
+            for that pattern on this owner, not a request policy or hold.
+            Register before the first request. Use a context
             route for all its pages, including a popup's first request. These
             routes do not intercept `api-request` calls. See
             [[playwright.guide.network#patterns]] for URL globs and limitations.
@@ -58,6 +59,128 @@ documentation:
             `close` is idempotent. Closing a context closes its pages. Closing a
             page created directly by `browser.new-page` ends its private context.
             Closing a page from an explicit context leaves that context alive.
+    - id: policy
+      title: Confine Chromium requests to a test origin
+      blocks:
+        - type: example
+          id: scoped-context
+          title: Allow the assigned listener, except one path and its descendants
+          language: terrane
+          mode: illustrative
+          source: |-
+            policy = instance request-policy; {
+                origin = origin
+                blocked-paths = (list; '/jobs')
+            }
+            options = instance context-options; {
+                base-url = origin
+                network = move policy
+            }
+            context = await driver.new-context; move options
+            tab = await context.new-page;
+            _ = await tab.goto; '/'
+            blocked = await context.blocked-requests;
+            assert; (blocked.complete;) and blocked.events.length == 0
+        - type: markdown
+          markdown: |-
+            `request-policy.origin` is one absolute HTTP or HTTPS origin, not
+            a host prefix or base path. `blocked-paths` defaults to an empty
+            string list. Use absolute paths without dot segments, queries,
+            fragments or trailing slashes. Both paths and requests are
+            percent-decoded once; `/a%20b` and `/a b` match the same path.
+            Use `%25` for a literal percent sign. Invalid escapes reject the
+            policy or block the request. Runs of slashes and backslashes count
+            as one separator. `/jobs` rejects `/jobs?now`, `//jobs` and
+            `/jobs/1`, but not `/jobs-old`. The optional `image-directory` is an absolute
+            URL ending in `/`. Only browser image GETs under that directory
+            on the specified other origin qualify, not scripts or API reads.
+
+            Static replies and request holds run before the policy, even
+            when requests overlap. A route can return a local reply for a
+            forbidden destination without sending traffic or recording a block.
+            Releasing a hold still subjects the request to the policy.
+
+            Chromium checks each outgoing HTTP destination, including the
+            first navigation of an unclaimed popup and cross-origin redirects
+            from `fetch` and `XMLHttpRequest`. While the context remains open,
+            the policy still checks redirects from `fetch` with `keepalive`
+            and `navigator.sendBeacon` after the originating page closes.
+            Read `blocked-requests` on the context, not the closed page.
+            Other engines reject this option.
+
+            A permitted beacon redirect can remain pending until the page
+            closes. If a test needs to prove delivery, check the receiving
+            listener. An empty blocked batch does not confirm delivery.
+
+            Guarded contexts disable Speculation Rules prefetching and
+            prerendering, even for permitted URLs. No request is sent for a
+            suppressed candidate, so there is no `blocked` event. Visiting
+            the URL still checks the policy. Ordinary `<link rel="prefetch">`
+            requests go through the policy as usual.
+
+            These controls apply to a whole Chromium process. The first
+            guarded context starts a second process, shared by all guarded
+            contexts on that browser and closed by `browser.close;`. Contexts
+            without a policy keep their original settings. Use Playwright's
+            matching Chromium build: a custom executable may ignore the
+            speculative loading controls. Do not set `PrefetchSchedulerTesting`
+            in `launch-options.args`; guarded contexts reject that override.
+
+            Service worker registration is blocked. `SharedWorker` is
+            unavailable in guarded windows because shared workers do not use
+            the page's routes. `WebSocketStream` is unavailable in both
+            guarded windows and dedicated workers. Feature detection and
+            attempts to use a missing constructor do not produce network
+            events. Dedicated workers can still fetch allowed resources.
+            Ordinary `WebSocket` attempts are blocked and recorded, including
+            in dedicated workers, where the constructor throws `SecurityError`.
+            This test aid is not an OS network sandbox. It does not restrict
+            other browser sessions or processes.
+
+            Page and context API clients check the resolved URL separately.
+            They return the initial redirect and reject positive redirect
+            limits. Inspect `Location` and submit any next request explicitly.
+            A forbidden direct request throws `playwright-error`.
+
+            Drain `context.blocked-requests;` after reaching the application
+            checkpoint. The separate [[playwright.api.page#events|event-batch]]
+            records `blocked` attempts across pages, dedicated workers and
+            the direct API, with URL and resource type in `text`. HTTP events
+            also include the method. It uses the same capacity as page events.
+            Calling it without a policy is an error.
+    - id: hold
+      title: Hold a single request without blocking the next action
+      blocks:
+        - type: example
+          id: held-request
+          title: Page methods
+          language: terrane
+          mode: illustrative
+          source: |-
+            async function hold-next; pattern string
+            async function wait-for-held int; timeout-ms int|none = none
+            async function release-held; request-id int, expect-failure bool = false, timeout-ms int|none = none
+            async function cancel-hold;
+        - type: markdown
+          markdown: |-
+            Arm one [[playwright.guide.network#patterns|pattern]] per page,
+            trigger a background request, then wait for its identity. Do not
+            await an action that cannot finish until that same request returns.
+            A matching request from another tab does not consume the hold.
+            Later matches proceed normally. Matching static abort or fulfil
+            rules on the page take priority, as do matching context rules
+            added **after** the hold. Such a rule handles the request without
+            consuming the hold. `unroute` removes those rules, not the hold.
+            Release only the matching identity;
+            the request continues through remaining routes. `expect-failure`
+            waits for that request's transport failure, not an HTTP error or
+            another request to the same URL. Use it when the app cancels an
+            old fetch. It does not abort the request itself.
+
+            The wait for a match disarms on timeout. Both waits default to
+            the launch timeout in milliseconds. Use `cancel-hold` in cleanup
+            to disarm or abort a captured request without waiting for another
+            match. Closing the context also cancels pending work.
     - id: client
       title: api-request
       blocks:
@@ -96,6 +219,9 @@ documentation:
             - field: form (map of string, string)|none
               default: none
               meaning: URL-encoded form fields. Supply original strings rather than percent-encoding them first.
+            - field: multipart multipart-form|none
+              default: none
+              meaning: Ordered text and binary file parts. Repeated names are preserved.
             - field: data string|none
               default: none
               meaning: Text to send as the body. Set the content type your service requires.
@@ -110,11 +236,29 @@ documentation:
               meaning: Positive 32-bit request timeout in milliseconds. Omit to use the applicable Playwright default.
         - type: markdown
           markdown: |-
-            Choose **at most one** of `form`, `data` and `json`. The package
+            Choose **at most one** of `form`, `multipart`, `data` and `json`. The package
             rejects conflicting body types before sending. A Terrane `none`
             omits the option; a document representing JSON null is a body.
             `form` is not multipart upload. For a browser file input use
             [[playwright.guide.files#upload]].
+        - type: example
+          id: multipart
+          title: Send two files under one field name without a page action
+          language: terrane
+          mode: illustrative
+          source: |-
+            body = instance multipart-form;
+            body.field; 'title', 'West entrance'
+            body.file; 'views', 'front.png', 'image/png', move front
+            body.file; 'views', 'side.jpg', 'image/jpeg', move side
+            api = context.request;
+            reply = await api.post; '/upload', (instance request-options; { multipart = move body })
+        - type: markdown
+          markdown: |-
+            `field` appends two strings: field name and value. `file` takes
+            the field name, file name, MIME type and bytes, never a path.
+            Do not set `Content-Type`; the driver creates the boundary.
+            Allow for Base64 expansion in the command limit.
     - id: response
       title: api-response and response-header
       blocks:

@@ -120,8 +120,10 @@ documentation:
               [[playwright.guide.troubleshooting#deadlines|inner deadlines]]
               to report the cause before the runner terminates the process.
             - `--jobs` controls process parallelism. Budget for a browser per
-              concurrent case. Within one browser, await each operation before
-              starting another, even if it targets a different tab.
+              concurrent case, plus a second Chromium process for cases using
+              a [[playwright.api.network#policy|request policy]]. Within one
+              browser, await each operation before starting another, even if
+              it targets a different tab.
             - Relative downloads and traces inside the case directory are
               temporary. To retain evidence, pass a trusted, writable absolute
               destination with a unique name per case and run. Restrict access
